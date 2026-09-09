@@ -1,0 +1,10 @@
+[Unit]
+Description=Bybit Position Monitor + Sync
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/bybit_project
+ExecStart=/bin/bash -c 'python3 monitor.py && python3 sync_trades.py'
+StandardOutput=journal
+StandardError=journal

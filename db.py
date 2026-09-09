@@ -12,8 +12,9 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# Путь к файлу базы данных берётся из .env или используется default
-DB_PATH = Path(os.getenv("DB_PATH", "trades.db"))
+# Путь к файлу базы данных — всегда рядом с db.py, независимо от cwd
+_BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = Path(os.getenv("DB_PATH", str(_BASE_DIR / "trades.db")))
 
 
 def get_connection() -> sqlite3.Connection:
@@ -91,6 +92,40 @@ def init_db() -> None:
             -- Временны́е метки
             created_at          TEXT,
             updated_at          TEXT
+        )
+        """)
+
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS cashflow (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+
+            date                TEXT,
+            time                TEXT,
+
+            -- 'deposit' | 'withdrawal'
+            type                TEXT NOT NULL,
+            amount              REAL NOT NULL,
+            note                TEXT,
+
+            created_at          TEXT
+        )
+        """)
+
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS account_pnl (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+
+            order_id            TEXT UNIQUE,
+            symbol              TEXT,
+            side                TEXT,
+            qty                 REAL,
+            avg_entry_price     REAL,
+            avg_exit_price      REAL,
+            closed_pnl          REAL,
+            opened_time         TEXT,
+            closed_time         TEXT,
+
+            created_at          TEXT
         )
         """)
         conn.commit()
@@ -178,6 +213,112 @@ def get_all_trades() -> list[dict]:
     try:
         rows = conn.execute(
             "SELECT * FROM trades ORDER BY id DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+# ══════════════════════════════════════════════
+# Движение капитала (пополнения / выводы)
+# ══════════════════════════════════════════════
+
+def save_cashflow(data: dict) -> int:
+    """
+    Сохранить запись о пополнении/выводе средств.
+    Возвращает id созданной записи.
+    """
+    conn = get_connection()
+    try:
+        columns = ", ".join(data.keys())
+        placeholders = ", ".join(["?" for _ in data])
+        values = list(data.values())
+
+        cursor = conn.execute(
+            f"INSERT INTO cashflow ({columns}) VALUES ({placeholders})",
+            values,
+        )
+        conn.commit()
+        return cursor.lastrowid
+    finally:
+        conn.close()
+
+
+def get_all_cashflow() -> list[dict]:
+    """Получить все записи движения капитала, отсортированные по дате (новые сверху)."""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM cashflow ORDER BY id DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def delete_cashflow(cashflow_id: int) -> None:
+    """Удалить запись движения капитала по id."""
+    conn = get_connection()
+    try:
+        conn.execute("DELETE FROM cashflow WHERE id = ?", (cashflow_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_net_deposited() -> float:
+    """Чистая сумма внесённого капитала: пополнения минус выводы."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN type = 'deposit'    THEN amount ELSE 0 END), 0) -
+                COALESCE(SUM(CASE WHEN type = 'withdrawal' THEN amount ELSE 0 END), 0) AS net
+            FROM cashflow
+            """
+        ).fetchone()
+        return float(row["net"]) if row and row["net"] is not None else 0.0
+    finally:
+        conn.close()
+
+
+# ══════════════════════════════════════════════
+# P&L всего аккаунта (синхронизируется с Bybit целиком, не только сделки бота)
+# ══════════════════════════════════════════════
+
+def save_account_pnl_rows(rows: list[dict]) -> int:
+    """
+    Сохранить записи закрытого P&L с Bybit. Дубликаты (по order_id)
+    игнорируются — можно безопасно вызывать повторно для одних и тех же
+    данных (бэкфилл, повторный инкрементальный синк).
+    Возвращает количество реально вставленных новых строк.
+    """
+    if not rows:
+        return 0
+    conn = get_connection()
+    try:
+        inserted = 0
+        for row in rows:
+            columns = ", ".join(row.keys())
+            placeholders = ", ".join(["?" for _ in row])
+            cursor = conn.execute(
+                f"INSERT OR IGNORE INTO account_pnl ({columns}) VALUES ({placeholders})",
+                list(row.values()),
+            )
+            inserted += cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+        conn.commit()
+        return inserted
+    finally:
+        conn.close()
+
+
+def get_all_account_pnl() -> list[dict]:
+    """Получить всю историю P&L по аккаунту, новые сверху."""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM account_pnl ORDER BY closed_time DESC, id DESC"
         ).fetchall()
         return [dict(r) for r in rows]
     finally:

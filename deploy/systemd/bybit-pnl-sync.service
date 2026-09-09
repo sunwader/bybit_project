@@ -1,0 +1,10 @@
+[Unit]
+Description=Bybit Account P&L Sync (whole account, all instruments)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/bybit_project
+ExecStart=/usr/bin/python3 sync_account_pnl.py
+StandardOutput=journal
+StandardError=journal

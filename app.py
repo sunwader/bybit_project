@@ -11,12 +11,17 @@ Flask + SQLite + тёмный HTML/CSS фронтенд.
 
 import os
 import math
+from datetime import datetime
 from flask import Flask, render_template, request, jsonify, redirect, url_for
 
 from dotenv import load_dotenv
 from pybit.unified_trading import HTTP
 
-from db import init_db, get_all_trades, get_trade_by_id, update_trade
+from db import (
+    init_db, get_all_trades, get_trade_by_id, update_trade,
+    save_cashflow, get_all_cashflow, delete_cashflow, get_net_deposited,
+    get_all_account_pnl,
+)
 
 # ──────────────────────────────────────────────
 # Конфигурация
@@ -91,49 +96,57 @@ def sign_class(v) -> str:
         return ""
 
 
+@app.template_filter("position_side")
+def position_side(closing_side: str) -> str:
+    """
+    Bybit в get_closed_pnl отдаёт сторону ЗАКРЫВАЮЩЕГО ордера, а не
+    направление позиции — закрытие лонга всегда идёт через Sell, шорта —
+    через Buy. Разворачиваем в понятное направление позиции.
+    """
+    if closing_side == "Sell":
+        return "Long"
+    if closing_side == "Buy":
+        return "Short"
+    return closing_side or "—"
+
+
 # ══════════════════════════════════════════════
 # Статистика
 # ══════════════════════════════════════════════
 
-def calculate_stats(trades: list[dict]) -> dict:
+def calculate_account_stats(account_pnl: list[dict], net_deposited: float = 0.0) -> dict:
     """
-    Рассчитать статистику по всем сделкам:
-    win rate, avg R, profit factor, max drawdown, exit type breakdown.
+    Рассчитать статистику по ВСЕЙ истории закрытого P&L аккаунта (таблица
+    account_pnl, синхронизируется с Bybit целиком через sync_account_pnl.py) —
+    win rate, profit factor, итоговый P&L ($ и %).
 
-    Учитываются только закрытые сделки (status='closed') с result_r != None.
+    total_pnl_pct считается относительно чистой суммы внесённого капитала
+    (пополнения минус выводы, см. вкладку «Капитал»).
+
+    Avg R и разбивка по типу выхода здесь не считаются: R и exit_type
+    определены только для сделок бота с сохранённым risk_amount/стопами
+    (таблица trades), а не для всей истории аккаунта.
     """
-    closed = [
-        t for t in trades
-        if t.get("status") == "closed"
-        and t.get("result_r") is not None
-        and t.get("result_usd") is not None
-    ]
-    open_count = sum(1 for t in trades if t.get("status") == "open")
-
     empty = {
-        "total_closed":   0,
-        "open_count":     open_count,
-        "wins":           0,
-        "losses":         0,
-        "win_rate":       0.0,
-        "avg_r":          0.0,
-        "profit_factor":  0.0,
+        "total_closed":      0,
+        "wins":              0,
+        "losses":            0,
+        "win_rate":          0.0,
+        "profit_factor":     0.0,
         "profit_factor_str": "—",
-        "max_drawdown":   0.0,
-        "total_pnl":      0.0,
-        "exit_types":     {},
+        "total_pnl":         0.0,
+        "total_pnl_pct":     None,
     }
-    if not closed:
+    if not account_pnl:
         return empty
 
-    wins   = [t for t in closed if float(t["result_r"]) > 0]
-    losses = [t for t in closed if float(t["result_r"]) <= 0]
+    wins   = [r for r in account_pnl if float(r["closed_pnl"]) > 0]
+    losses = [r for r in account_pnl if float(r["closed_pnl"]) <= 0]
 
-    win_rate = len(wins) / len(closed) * 100
-    avg_r    = sum(float(t["result_r"]) for t in closed) / len(closed)
+    win_rate = len(wins) / len(account_pnl) * 100
 
-    gross_profit = sum(float(t["result_usd"]) for t in wins)
-    gross_loss   = abs(sum(float(t["result_usd"]) for t in losses))
+    gross_profit = sum(float(r["closed_pnl"]) for r in wins)
+    gross_loss   = abs(sum(float(r["closed_pnl"]) for r in losses))
 
     if gross_loss > 0:
         profit_factor     = gross_profit / gross_loss
@@ -145,40 +158,18 @@ def calculate_stats(trades: list[dict]) -> dict:
         profit_factor     = 0.0
         profit_factor_str = "0.00"
 
-    # Max drawdown: максимальное падение от пика кумулятивного P&L
-    sorted_closed = sorted(
-        closed,
-        key=lambda x: (x.get("date") or "", x.get("time") or ""),
-    )
-    equity, peak, max_dd = 0.0, 0.0, 0.0
-    for t in sorted_closed:
-        equity += float(t["result_usd"])
-        if equity > peak:
-            peak = equity
-        dd = peak - equity
-        if dd > max_dd:
-            max_dd = dd
-
-    total_pnl = sum(float(t["result_usd"]) for t in closed)
-
-    # Количество сделок по типу выхода
-    exit_types: dict[str, int] = {}
-    for t in closed:
-        et = t.get("exit_type") or "unknown"
-        exit_types[et] = exit_types.get(et, 0) + 1
+    total_pnl = sum(float(r["closed_pnl"]) for r in account_pnl)
+    total_pnl_pct = (total_pnl / net_deposited * 100) if net_deposited > 0 else None
 
     return {
-        "total_closed":      len(closed),
-        "open_count":        open_count,
+        "total_closed":      len(account_pnl),
         "wins":              len(wins),
         "losses":            len(losses),
         "win_rate":          win_rate,
-        "avg_r":             avg_r,
         "profit_factor":     profit_factor if not math.isinf(profit_factor) else 999,
         "profit_factor_str": profit_factor_str,
-        "max_drawdown":      max_dd,
         "total_pnl":         total_pnl,
-        "exit_types":        exit_types,
+        "total_pnl_pct":     total_pnl_pct,
     }
 
 
@@ -189,11 +180,21 @@ def calculate_stats(trades: list[dict]) -> dict:
 @app.route("/")
 def index():
     """
-    Главная страница: список всех сделок + блок статистики.
+    Главная страница: весь аккаунт целиком, а не только сделки бота.
+    Открытые позиции подгружаются на клиенте через /api/open-positions
+    (текущие позиции на Bybit — по всем инструментам). Закрытые сделки и
+    статистика — из account_pnl, синхронизируемой sync_account_pnl.py со
+    всей историей closed P&L аккаунта.
     """
-    trades = get_all_trades()
-    stats  = calculate_stats(trades)
-    return render_template("index.html", trades=trades, stats=stats)
+    account_pnl = get_all_account_pnl()
+    net_deposited = get_net_deposited()
+    stats = calculate_account_stats(account_pnl, net_deposited=net_deposited)
+
+    return render_template(
+        "index.html",
+        closed_trades=account_pnl[:300],
+        stats=stats,
+    )
 
 
 @app.route("/trade/<int:trade_id>")
@@ -218,11 +219,105 @@ def save_notes(trade_id: int):
     return redirect(url_for("trade_detail", trade_id=trade_id))
 
 
+@app.route("/capital")
+def capital():
+    """
+    Вкладка «Капитал»: журнал пополнений и выводов средств.
+    """
+    entries = get_all_cashflow()
+    net_deposited = get_net_deposited()
+    total_deposits    = sum(float(e["amount"]) for e in entries if e["type"] == "deposit")
+    total_withdrawals = sum(float(e["amount"]) for e in entries if e["type"] == "withdrawal")
+    return render_template(
+        "capital.html",
+        entries=entries,
+        net_deposited=net_deposited,
+        total_deposits=total_deposits,
+        total_withdrawals=total_withdrawals,
+    )
+
+
+@app.route("/capital/add", methods=["POST"])
+def capital_add():
+    """
+    Добавить запись о пополнении/выводе средств (POST из формы на /capital).
+    """
+    cf_type = request.form.get("type", "").strip()
+    amount_raw = request.form.get("amount", "").strip()
+    note = request.form.get("note", "").strip()
+
+    if cf_type not in ("deposit", "withdrawal"):
+        return redirect(url_for("capital"))
+
+    try:
+        amount = abs(float(amount_raw))
+    except ValueError:
+        return redirect(url_for("capital"))
+
+    if amount <= 0:
+        return redirect(url_for("capital"))
+
+    now = datetime.now()
+    save_cashflow({
+        "date":       now.strftime("%Y-%m-%d"),
+        "time":       now.strftime("%H:%M:%S"),
+        "type":       cf_type,
+        "amount":     amount,
+        "note":       note,
+        "created_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    return redirect(url_for("capital"))
+
+
+@app.route("/capital/<int:cashflow_id>/delete", methods=["POST"])
+def capital_delete(cashflow_id: int):
+    """
+    Удалить запись о пополнении/выводе средств.
+    """
+    delete_cashflow(cashflow_id)
+    return redirect(url_for("capital"))
+
+
+@app.route("/api/open-positions")
+def api_open_positions():
+    """
+    JSON-эндпоинт: ВСЕ текущие открытые позиции на Bybit (по всем
+    инструментам, не только те, что отслеживает таблица trades бота).
+    Опрашивается JavaScript на главной странице для блока «Открытые позиции».
+    """
+    try:
+        _bybit_auth = HTTP(
+            testnet=TESTNET,
+            api_key=API_KEY,
+            api_secret=API_SECRET,
+        )
+        resp = _bybit_auth.get_positions(category="linear", settleCoin="USDT")
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e), "positions": []})
+
+    positions = []
+    for pos in resp.get("result", {}).get("list", []):
+        size = float(pos.get("size", 0) or 0)
+        if size <= 0:
+            continue
+        positions.append({
+            "symbol":     pos.get("symbol"),
+            "side":       pos.get("side"),
+            "qty":        size,
+            "entry":      float(pos.get("avgPrice", 0) or 0),
+            "mark_price": float(pos.get("markPrice", 0) or 0),
+            "unrealized": float(pos.get("unrealisedPnl", 0) or 0),
+            "leverage":   pos.get("leverage"),
+        })
+
+    return jsonify({"ok": True, "positions": positions})
+
+
 @app.route("/api/live")
 def api_live():
     """
     JSON-эндпоинт для автоматического обновления открытых сделок.
-    Возвращает текущую цену и unrealized PnL для каждой открытой сделки.
+    Возвращает текущую цену и unrealized PnL (реальный с Bybit) для каждой открытой сделки.
     Опрашивается JavaScript каждые 30 секунд.
     """
     if _bybit is None:
@@ -232,7 +327,26 @@ def api_live():
     if not open_trades:
         return jsonify([])
 
-    # Группируем по символу чтобы делать один запрос на символ
+    # Получаем реальный unrealized PnL с Bybit через приватный API
+    real_pnl: dict[str, float] = {}
+    real_price: dict[str, float] = {}
+    try:
+        _bybit_auth = HTTP(
+            testnet=TESTNET,
+            api_key=API_KEY,
+            api_secret=API_SECRET,
+        )
+        pos_resp = _bybit_auth.get_positions(category="linear", settleCoin="USDT")
+        for pos in pos_resp.get("result", {}).get("list", []):
+            sym = pos.get("symbol", "")
+            size = float(pos.get("size", 0))
+            if size > 0:
+                real_pnl[sym]   = float(pos.get("unrealisedPnl", 0))
+                real_price[sym] = float(pos.get("markPrice", 0))
+    except Exception:
+        pass
+
+    # Группируем по символу
     by_symbol: dict[str, list[dict]] = {}
     for t in open_trades:
         sym = t["symbol"]
@@ -241,15 +355,25 @@ def api_live():
     result = []
     for sym, sym_trades in by_symbol.items():
         try:
-            resp = _bybit.get_tickers(category="linear", symbol=sym)
-            if resp["retCode"] != 0:
-                continue
-            price = float(resp["result"]["list"][0]["lastPrice"])
+            # Берём цену из позиций Bybit, или fallback через публичный тикер
+            if sym in real_price and real_price[sym] > 0:
+                price = real_price[sym]
+            else:
+                resp = _bybit.get_tickers(category="linear", symbol=sym)
+                if resp["retCode"] != 0:
+                    continue
+                price = float(resp["result"]["list"][0]["lastPrice"])
 
-            for t in sym_trades:
-                entry      = float(t["entry_price"])
-                qty        = float(t["qty_total"])
-                unrealized = (price - entry) * qty
+            for i, t in enumerate(sym_trades):
+                entry = float(t["entry_price"])
+                qty   = float(t["qty_total"])
+                # Если есть реальный PnL с Bybit — используем его (для первой записи по символу)
+                # для дублей считаем расчётно
+                if sym in real_pnl and i == 0:
+                    unrealized = real_pnl[sym]
+                else:
+                    unrealized = (price - entry) * qty
+
                 result.append({
                     "id":         t["id"],
                     "symbol":     sym,
@@ -260,6 +384,46 @@ def api_live():
             continue
 
     return jsonify(result)
+
+
+@app.route("/api/balance")
+def api_balance():
+    """
+    JSON-эндпоинт: баланс кошелька и суммарный unrealized PnL открытых позиций.
+    """
+    try:
+        _bybit_auth = HTTP(
+            testnet=TESTNET,
+            api_key=API_KEY,
+            api_secret=API_SECRET,
+        )
+        resp = _bybit_auth.get_wallet_balance(accountType="UNIFIED")
+        acc  = resp.get("result", {}).get("list", [{}])[0]
+
+        def _f(v):
+            try: return float(v) if v != '' else 0.0
+            except: return 0.0
+
+        total_equity   = _f(acc.get("totalEquity", 0))
+        unrealized_pnl = _f(acc.get("totalPerpUPL", 0))
+
+        # Для Unified берём данные из монеты USDT
+        coin_list = acc.get("coin", [])
+        usdt = next((c for c in coin_list if c.get("coin") == "USDT"), {})
+        used_margin       = _f(usdt.get("totalPositionIM", 0))
+        available_balance = _f(usdt.get("availableToWithdraw") or usdt.get("equity", 0)) - used_margin
+        if available_balance < 0:
+            available_balance = _f(usdt.get("walletBalance", 0)) - used_margin
+
+        return jsonify({
+            "equity":      total_equity,
+            "available":   available_balance,
+            "unrealized":  unrealized_pnl,
+            "used_margin": used_margin,
+            "ok":          True,
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)})
 
 
 # ══════════════════════════════════════════════

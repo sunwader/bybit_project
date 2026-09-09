@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Bybit Account P&L Sync every 5 minutes
+Requires=bybit-pnl-sync.service
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

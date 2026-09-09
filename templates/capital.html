@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% block title %}Trade Journal — Капитал{% endblock %}
+
+{% block content %}
+
+<div class="section-header">
+  <h1>Движение капитала</h1>
+</div>
+
+<!-- ═══════════════════════════════════════════
+     Сводка
+════════════════════════════════════════════ -->
+<div class="stats-grid">
+  <div class="stat-card">
+    <div class="stat-label">Пополнено</div>
+    <div class="stat-value green">+{{ total_deposits | usd }}</div>
+    <div class="stat-sub">суммарно</div>
+  </div>
+
+  <div class="stat-card">
+    <div class="stat-label">Выведено</div>
+    <div class="stat-value red">-{{ total_withdrawals | usd }}</div>
+    <div class="stat-sub">суммарно</div>
+  </div>
+
+  <div class="stat-card">
+    <div class="stat-label">Чистый капитал</div>
+    <div class="stat-value">{{ net_deposited | usd }}</div>
+    <div class="stat-sub">пополнения − выводы</div>
+  </div>
+</div>
+
+<hr class="divider">
+
+<!-- ═══════════════════════════════════════════
+     Форма добавления записи
+════════════════════════════════════════════ -->
+<h2>Добавить запись</h2>
+<form method="POST" action="{{ url_for('capital_add') }}" class="cashflow-form">
+  <select name="type" required>
+    <option value="deposit">Пополнение</option>
+    <option value="withdrawal">Вывод</option>
+  </select>
+  <input type="number" name="amount" step="0.01" min="0.01" placeholder="Сумма, $" required>
+  <input type="text" name="note" placeholder="Заметка (необязательно)">
+  <button type="submit" class="btn btn-primary">Добавить</button>
+</form>
+
+<hr class="divider">
+
+<!-- ═══════════════════════════════════════════
+     Таблица записей
+════════════════════════════════════════════ -->
+{% if entries %}
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>#</th>
+      <th>Дата</th>
+      <th>Время</th>
+      <th>Тип</th>
+      <th>Сумма</th>
+      <th>Заметка</th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for e in entries %}
+    <tr>
+      <td class="muted">#{{ e.id }}</td>
+      <td class="muted">{{ e.date or '—' }}</td>
+      <td class="muted">{{ e.time or '—' }}</td>
+      <td>
+        {% if e.type == 'deposit' %}
+          <span class="badge badge-win">Пополнение</span>
+        {% else %}
+          <span class="badge badge-loss">Вывод</span>
+        {% endif %}
+      </td>
+      <td class="{{ 'green' if e.type == 'deposit' else 'red' }}">
+        {% if e.type == 'deposit' %}+{% else %}-{% endif %}{{ e.amount | usd }}
+      </td>
+      <td class="muted">{{ e.note or '—' }}</td>
+      <td>
+        <form method="POST" action="{{ url_for('capital_delete', cashflow_id=e.id) }}" style="display:inline">
+          <button type="submit" class="btn btn-back" style="padding:4px 10px;font-size:11px">Удалить</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p class="muted">Записей пока нет.</p>
+{% endif %}
+
+{% endblock %}

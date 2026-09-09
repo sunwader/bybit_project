@@ -15,6 +15,7 @@ import logging
 import os
 import sys
 import time
+import requests
 from datetime import datetime
 from decimal import ROUND_DOWN, Decimal
 
@@ -33,6 +34,9 @@ load_dotenv()
 API_KEY    = os.getenv("BYBIT_API_KEY", "")
 API_SECRET = os.getenv("BYBIT_API_SECRET", "")
 TESTNET    = os.getenv("TESTNET", "false").lower() == "true"
+
+TELEGRAM_TOKEN   = os.getenv("TELEGRAM_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
 # Риск на сделку (0.0075 = 0.75% от баланса)
 RISK_PCT = float(os.getenv("RISK_PCT", "0.0075"))
@@ -59,6 +63,23 @@ logging.basicConfig(
     ],
 )
 log = logging.getLogger(__name__)
+
+
+# ──────────────────────────────────────────────
+# Telegram
+# ──────────────────────────────────────────────
+
+def tg_send(text: str) -> None:
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML"},
+            timeout=10,
+        )
+    except Exception as e:
+        log.warning(f"Telegram: {e}")
 
 
 # ══════════════════════════════════════════════
@@ -382,6 +403,43 @@ def place_limit_order(
     return resp["result"]["orderId"]
 
 
+def place_stop_limit_order(
+    session: HTTP,
+    symbol: str,
+    side: str,
+    qty: float,
+    trigger_price: float,
+    limit_price: float,
+) -> str:
+    """
+    Выставить stop-limit ордер для входа на пробое.
+
+    trigger_price — цена активации (уровень пробоя)
+    limit_price   — цена лимитного ордера после активации
+                    (чуть выше trigger чтобы наверняка исполниться)
+
+    Активируется только когда цена достигает trigger_price,
+    что защищает от входа до реального пробоя.
+    """
+    resp = session.place_order(
+        category="linear",
+        symbol=symbol,
+        side=side,
+        orderType="Limit",
+        qty=fmt(qty),
+        price=fmt(limit_price),
+        triggerPrice=fmt(trigger_price),
+        triggerBy="LastPrice",
+        triggerDirection=1,   # 1 = активировать когда цена растёт до triggerPrice
+        timeInForce="GTC",
+        reduceOnly=False,
+    )
+    if resp["retCode"] != 0:
+        raise RuntimeError(f"Stop-limit ордер {side} {symbol}: {resp['retMsg']}")
+
+    return resp["result"]["orderId"]
+
+
 def wait_for_fill(
     session: HTTP,
     symbol: str,
@@ -457,6 +515,24 @@ def wait_for_fill(
     return 0.0, 0.0
 
 
+def get_open_position(session: HTTP, symbol: str) -> dict | None:
+    """
+    Получить текущую открытую позицию по символу напрямую с Bybit.
+    Источник истины на случай, если опрос статуса ордера (get_open_orders/
+    get_order_history) не ответил вовремя или упал с исключением —
+    сама позиция на бирже не может «соврать» о том, что вход состоялся.
+    Возвращает None если позиции нет или запрос не удался.
+    """
+    try:
+        resp = session.get_positions(category="linear", symbol=symbol)
+        for pos in resp.get("result", {}).get("list", []):
+            if float(pos.get("size", 0)) > 0:
+                return pos
+    except Exception as e:
+        log.warning(f"get_open_position({symbol}): {e}")
+    return None
+
+
 def set_stop_loss(session: HTTP, symbol: str, stop_price: float, tick_size: float) -> None:
     """
     Установить позиционный стоп-лосс через set_trading_stop.
@@ -486,6 +562,9 @@ def main() -> None:
     )
     parser.add_argument("symbol",          type=str,   help="Символ (например SOLUSDT)")
     parser.add_argument("breakout_level",  type=float, help="Уровень пробоя")
+    parser.add_argument("--rs-override", action="store_true", help="Пропустить BTC-фильтр (RS-сигнал)")
+    parser.add_argument("--auto",          action="store_true",
+                        help="Автоматически подтвердить ордер без запроса")
     args = parser.parse_args()
 
     symbol         = args.symbol.upper()
@@ -560,10 +639,13 @@ def main() -> None:
     all_ok = True  # флаг — все ли фильтры прошли
 
     # Фильтр 1: BTC режим
-    try:
-        btc_ok, btc_msg = check_btc_filter(session)
-    except Exception as e:
-        btc_ok, btc_msg = False, f"Ошибка проверки BTC: {e}"
+    if args.rs_override:
+        btc_ok, btc_msg = True, "пропущен (RS-override)"
+    else:
+        try:
+            btc_ok, btc_msg = check_btc_filter(session)
+        except Exception as e:
+            btc_ok, btc_msg = False, f"Ошибка проверки BTC: {e}"
 
     mark = "✓" if btc_ok else "✗"
     print(f"  [{mark}] BTC-фильтр: {btc_msg}")
@@ -571,9 +653,9 @@ def main() -> None:
         all_ok = False
 
     # Фильтр 2: 24H объём
-    vol_ok = volume_24h >= 50_000_000
+    vol_ok = volume_24h >= 20_000_000
     mark   = "✓" if vol_ok else "✗"
-    print(f"  [{mark}] Объём 24H:   ${volume_24h / 1e6:,.1f}M  (мин: $50M)")
+    print(f"  [{mark}] Объём 24H:   ${volume_24h / 1e6:,.1f}M  (мин: $20M)")
     if not vol_ok:
         all_ok = False
 
@@ -670,6 +752,15 @@ def main() -> None:
     else:
         print(f"  [✓] Мин. лот: {qty_total} ≥ {min_qty}")
 
+    # Проверка минимальной стоимости ордера (Bybit: мин. 5 USDT)
+    MIN_ORDER_VALUE = 5.0
+    if qty_total > 0 and position_notional < MIN_ORDER_VALUE:
+        print(
+            f"  [✗] Стоимость ордера ${position_notional:.2f} < ${MIN_ORDER_VALUE} USDT "
+            f"(минимум Bybit). Увеличь баланс или RISK_PCT в .env"
+        )
+        all_ok = False
+
     # Проверка маржи ≤ 10% баланса
     if margin_pct > MAX_MARGIN_PCT:
         print(f"  [✗] Маржа {margin_pct:.1%} > {MAX_MARGIN_PCT:.0%} баланса")
@@ -678,8 +769,8 @@ def main() -> None:
         print(f"  [✓] Маржа: {margin_pct:.1%} ≤ {MAX_MARGIN_PCT:.0%}")
 
     # Разбивка на части: TP1 (30%), TP2 (30%), runner (40%)
-    qty_tp1    = round_qty(qty_total * 0.30, qty_step) if qty_total > 0 else 0.0
-    qty_tp2    = round_qty(qty_total * 0.30, qty_step) if qty_total > 0 else 0.0
+    qty_tp1    = round_qty(qty_total * 0.20, qty_step) if qty_total > 0 else 0.0
+    qty_tp2    = 0.0
     qty_runner = qty_total - qty_tp1 - qty_tp2         if qty_total > 0 else 0.0
 
     # Проверка: 30% qty после округления ≥ мин. лот
@@ -734,22 +825,25 @@ def main() -> None:
     if not all_ok:
         print("\n  [!] Один или несколько фильтров не пройдены. Торговля невозможна.")
         log.warning("Сделка отклонена: не пройдены фильтры")
-        sys.exit(0)
+        sys.exit(1)
 
     # ══════════════════════════════════════════
     # Блок 5: Подтверждение пользователя
     # ══════════════════════════════════════════
 
     print("\n  Все фильтры пройдены.")
-    try:
-        confirm = input("  Разместить ордер? [y/n]: ").strip().lower()
-    except (KeyboardInterrupt, EOFError):
-        print("\nОтменено.")
-        sys.exit(0)
+    if args.auto:
+        print("  [AUTO] Автоматическое подтверждение.")
+    else:
+        try:
+            confirm = input("  Разместить ордер? [y/n]: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print("\nОтменено.")
+            sys.exit(0)
 
-    if confirm != "y":
-        print("  Отменено пользователем.")
-        sys.exit(0)
+        if confirm != "y":
+            print("  Отменено пользователем.")
+            sys.exit(0)
 
     # ══════════════════════════════════════════
     # Блок 6: Обновление данных в момент входа
@@ -781,7 +875,7 @@ def main() -> None:
             f"  [!] Цена ушла на {fresh_dist:.4f} > 1.5·ATR ({1.5 * atr_fresh:.4f})."
             " Сделка отменена."
         )
-        sys.exit(0)
+        sys.exit(1)
 
     # ══════════════════════════════════════════
     # Блок 7: Размещение ордера
@@ -792,11 +886,28 @@ def main() -> None:
     except Exception as e:
         log.warning(f"Плечо: {e}")
 
-    print(f"\n  Размещение лимитного ордера: {qty_total} × {symbol} @ ${entry_fresh:.4f}...")
+    # Stop-limit ордер: триггер должен быть ВЫШЕ текущей цены.
+    # Если цена уже ушла выше уровня пробоя — ставим триггер
+    # на 0.1*ATR выше текущей цены (подтверждение продолжения).
+    # Лимит на 0.2*ATR выше триггера чтобы наверняка исполниться.
+    if fresh_price >= breakout_level:
+        trigger_price = round_price(fresh_price + 0.1 * atr_fresh, tick_size)
+        log.info(f"Цена {fresh_price} уже выше пробоя {breakout_level} — триггер от текущей цены")
+    else:
+        trigger_price = round_price(breakout_level, tick_size)
+
+    limit_price = round_price(trigger_price + 0.2 * atr_fresh, tick_size)
+
+    print(f"\n  Размещение stop-limit ордера: {qty_total} × {symbol}")
+    print(f"  Текущая цена:       ${fresh_price:.4f}")
+    print(f"  Триггер (пробой):   ${trigger_price:.4f}")
+    print(f"  Лимит (исполнение): ${limit_price:.4f}")
 
     try:
-        order_id = place_limit_order(session, symbol, "Buy", qty_total, entry_fresh)
-        log.info(f"Ордер размещён: {order_id}")
+        order_id = place_stop_limit_order(
+            session, symbol, "Buy", qty_total, trigger_price, limit_price
+        )
+        log.info(f"Stop-limit ордер размещён: {order_id} trigger={trigger_price} limit={limit_price}")
         print(f"  ID ордера: {order_id}")
     except Exception as e:
         log.error(f"Размещение ордера: {e}")
@@ -807,12 +918,31 @@ def main() -> None:
     # ══════════════════════════════════════════
 
     print("  Ожидание исполнения (макс. 5 минут)...")
-    filled_qty, avg_fill = wait_for_fill(session, symbol, order_id, timeout=300)
+    try:
+        filled_qty, avg_fill = wait_for_fill(session, symbol, order_id, timeout=300)
+    except Exception as e:
+        # Опрос статуса ордера упал (сеть/rate-limit) — это НЕ значит, что
+        # ордер не исполнился. Сверяемся с реальной позицией на бирже,
+        # прежде чем считать сделку несостоявшейся.
+        log.error(f"wait_for_fill упал с исключением: {e}")
+        filled_qty, avg_fill = 0.0, 0.0
+
+    if filled_qty <= 0:
+        # get_open_orders/get_order_history могли не ответить вовремя —
+        # проверяем позицию напрямую, прежде чем списывать сделку в брак.
+        pos = get_open_position(session, symbol)
+        if pos:
+            filled_qty = float(pos.get("size", 0))
+            avg_fill   = float(pos.get("avgPrice", 0)) or trigger_price
+            log.warning(
+                f"wait_for_fill не подтвердил исполнение, но позиция есть на "
+                f"Bybit: qty={filled_qty} @ {avg_fill} — использую эти данные"
+            )
 
     if filled_qty <= 0:
         print("  [!] Ордер не исполнен. Сделка пропущена.")
         log.warning("Нулевое исполнение — сделка пропущена")
-        sys.exit(0)
+        sys.exit(1)
 
     log.info(f"Исполнено: qty={filled_qty} @ {avg_fill:.4f}")
     print(f"\n  ✓ Исполнено: {filled_qty} контрактов @ ${avg_fill:.4f}")
@@ -835,8 +965,8 @@ def main() -> None:
     actual_tp2 = round_price(actual_entry + 4.0 * actual_R, tick_size)
 
     # Разбивка от фактически заполненного qty
-    qty_tp1_a   = round_qty(filled_qty * 0.30, qty_step)
-    qty_tp2_a   = round_qty(filled_qty * 0.30, qty_step)
+    qty_tp1_a   = round_qty(filled_qty * 0.20, qty_step)
+    qty_tp2_a   = 0.0
     qty_runner_a = filled_qty - qty_tp1_a - qty_tp2_a
 
     # ══════════════════════════════════════════
@@ -919,15 +1049,35 @@ def main() -> None:
         "updated_at":         now.isoformat(),
     }
 
-    trade_id = save_trade(trade_row)
-    log.info(f"Сделка записана в БД, ID={trade_id}")
+    trade_id = None
+    for attempt in range(1, 4):
+        try:
+            trade_id = save_trade(trade_row)
+            log.info(f"Сделка записана в БД, ID={trade_id}")
+            break
+        except Exception as e:
+            log.error(f"save_trade попытка {attempt}/3: {e}")
+            if attempt < 3:
+                time.sleep(2)
+
+    if trade_id is None:
+        # Позиция и защитные ордера уже на бирже — только запись в журнал
+        # не удалась. Не теряем эти данные молча.
+        log.critical(f"НЕ УДАЛОСЬ ЗАПИСАТЬ СДЕЛКУ В БД: {trade_row}")
+        tg_send(
+            f"⚠️ <b>{symbol}</b> — позиция открыта на Bybit, но НЕ записана в журнал!\n"
+            f"   Вход:  <code>${actual_entry:.4f}</code>  qty=<code>{filled_qty}</code>\n"
+            f"   Стоп:  <code>${actual_stop:.4f}</code>\n"
+            f"   Ордер: <code>{order_id}</code>\n"
+            f"   Добавьте запись в trades.db вручную."
+        )
 
     # ══════════════════════════════════════════
     # Итоговое резюме
     # ══════════════════════════════════════════
 
     print(f"\n{'═'*62}")
-    print(f"  СДЕЛКА ОТКРЫТА  |  ID в базе данных: {trade_id}")
+    print(f"  СДЕЛКА ОТКРЫТА  |  ID в базе данных: {trade_id if trade_id is not None else 'НЕ ЗАПИСАНА — см. лог'}")
     print(f"{'═'*62}")
     print(f"  Символ:         {symbol}")
     print(f"  Вход:           ${actual_entry:.4f}")
@@ -937,7 +1087,8 @@ def main() -> None:
     print(f"  Runner:                          qty={qty_runner_a:.4g}")
     print(f"  Трейлинг:       {trailing_pct:.2%}")
     print(f"  Риск:           ${risk_amount:.2f}")
-    print(f"\n  Запустите: python position_monitor.py {trade_id}")
+    if trade_id is not None:
+        print(f"\n  Запустите: python position_monitor.py {trade_id}")
     print(f"{'═'*62}\n")
 
 

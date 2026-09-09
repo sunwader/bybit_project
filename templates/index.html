@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}Trade Journal — Все сделки{% endblock %}
+{% block title %}Trade Journal — Весь аккаунт{% endblock %}
 
 {% block content %}
 
@@ -8,16 +8,36 @@
 ════════════════════════════════════════════ -->
 <div class="section-header">
   <h1>Журнал сделок</h1>
-  {% if stats.open_count > 0 %}
-    <span class="live-hint">
-      <span class="live-dot"></span>
-      {{ stats.open_count }} открытых — авто-обновление каждые 30с
-    </span>
-  {% endif %}
+  <span class="live-hint" id="open-count-hint" hidden>
+    <span class="live-dot"></span>
+    <span id="open-count-text"></span> — авто-обновление каждые 30с
+  </span>
 </div>
 
 <!-- ═══════════════════════════════════════════
-     Блок статистики
+     Панель баланса
+════════════════════════════════════════════ -->
+<div class="balance-bar" id="balance-bar">
+  <div class="balance-item">
+    <span class="balance-label">Баланс (equity)</span>
+    <span class="balance-value" id="bal-equity">—</span>
+  </div>
+  <div class="balance-item">
+    <span class="balance-label">Доступно</span>
+    <span class="balance-value" id="bal-available">—</span>
+  </div>
+  <div class="balance-item">
+    <span class="balance-label">Использовано маржи</span>
+    <span class="balance-value" id="bal-margin">—</span>
+  </div>
+  <div class="balance-item">
+    <span class="balance-label">Нереализованный P&L</span>
+    <span class="balance-value" id="bal-unrealized">—</span>
+  </div>
+</div>
+
+<!-- ═══════════════════════════════════════════
+     Блок статистики (весь аккаунт)
 ════════════════════════════════════════════ -->
 {% if stats.total_closed > 0 %}
 <div class="stats-grid">
@@ -31,14 +51,6 @@
   </div>
 
   <div class="stat-card">
-    <div class="stat-label">Avg R</div>
-    <div class="stat-value {{ stats.avg_r | sign_class }}">
-      {{ stats.avg_r | r_fmt }}
-    </div>
-    <div class="stat-sub">средний результат</div>
-  </div>
-
-  <div class="stat-card">
     <div class="stat-label">Profit Factor</div>
     <div class="stat-value {% if stats.profit_factor >= 1 %}green{% else %}red{% endif %}">
       {{ stats.profit_factor_str }}
@@ -47,41 +59,29 @@
   </div>
 
   <div class="stat-card">
-    <div class="stat-label">Max Drawdown</div>
-    <div class="stat-value red">
-      -{{ stats.max_drawdown | usd }}
-    </div>
-    <div class="stat-sub">пик → дно (cumulative)</div>
-  </div>
-
-  <div class="stat-card">
     <div class="stat-label">Итого P&L</div>
     <div class="stat-value {{ stats.total_pnl | sign_class }}">
       {% if stats.total_pnl >= 0 %}+{% endif %}{{ stats.total_pnl | usd }}
     </div>
-    <div class="stat-sub">все закрытые</div>
+    <div class="stat-sub">
+      {% if stats.total_pnl_pct is not none %}
+        <span class="{{ stats.total_pnl_pct | sign_class }}">
+          {% if stats.total_pnl_pct >= 0 %}+{% endif %}{{ '%.1f'|format(stats.total_pnl_pct) }}%
+        </span>
+        от внесённого капитала
+      {% else %}
+        все закрытые
+      {% endif %}
+    </div>
   </div>
 
   <div class="stat-card">
     <div class="stat-label">Сделок</div>
     <div class="stat-value">{{ stats.total_closed }}</div>
-    <div class="stat-sub">
-      {% if stats.open_count %}{{ stats.open_count }} открытых{% else %}нет открытых{% endif %}
-    </div>
+    <div class="stat-sub">весь аккаунт</div>
   </div>
 
 </div>
-
-<!-- Разбивка по типу выхода -->
-{% if stats.exit_types %}
-<div class="exit-pills">
-  {% for exit_type, count in stats.exit_types.items() | sort %}
-    <div class="exit-pill">
-      {{ exit_type }}: <strong>{{ count }}</strong>
-    </div>
-  {% endfor %}
-</div>
-{% endif %}
 
 {% else %}
 <p class="muted" style="margin-bottom:24px">Нет закрытых сделок для подсчёта статистики.</p>
@@ -90,152 +90,135 @@
 <hr class="divider">
 
 <!-- ═══════════════════════════════════════════
-     Таблица сделок
+     Открытые позиции (все текущие позиции на Bybit, грузятся JS-ом)
 ════════════════════════════════════════════ -->
-{% if trades %}
+<h2>Открытые позиции</h2>
+<div class="table-wrap" style="margin-bottom:28px">
+<table>
+  <thead>
+    <tr>
+      <th>Символ</th>
+      <th>Сторона</th>
+      <th>Кол-во</th>
+      <th>Вход</th>
+      <th>Текущая цена</th>
+      <th>Unrealized P&amp;L</th>
+      <th>Плечо</th>
+    </tr>
+  </thead>
+  <tbody id="open-positions-body">
+    <tr><td colspan="7" class="muted">Загрузка…</td></tr>
+  </tbody>
+</table>
+</div>
+
+<!-- ═══════════════════════════════════════════
+     Закрытые сделки (вся история P&L аккаунта из account_pnl)
+════════════════════════════════════════════ -->
+{% if closed_trades %}
+<h2>Закрытые сделки</h2>
 <div class="table-wrap">
 <table>
   <thead>
     <tr>
-      <th>#</th>
-      <th>Дата</th>
+      <th>Закрыта</th>
       <th>Символ</th>
+      <th>Сторона</th>
+      <th>Кол-во</th>
       <th>Вход</th>
-      <th>Стоп</th>
-      <th>TP1 / TP2</th>
-      <th>Позиция</th>
-      <th>Статус</th>
-      <th>Цена / Выход</th>
+      <th>Выход</th>
       <th>P&amp;L $</th>
-      <th>R</th>
-      <th>Тип выхода</th>
     </tr>
   </thead>
   <tbody>
-    {% for t in trades %}
-    {# Определяем класс строки по статусу/результату #}
-    {% if t.status == 'open' %}
-      {% set row_class = 'row-open' %}
-    {% elif t.result_r and t.result_r > 0 %}
-      {% set row_class = 'row-win' %}
-    {% elif t.result_r and t.result_r < 0 %}
-      {% set row_class = 'row-loss' %}
-    {% else %}
-      {% set row_class = '' %}
-    {% endif %}
-
-    <tr class="{{ row_class }}" id="trade-row-{{ t.id }}">
-
-      <!-- ID -->
-      <td><a href="{{ url_for('trade_detail', trade_id=t.id) }}">#{{ t.id }}</a></td>
-
-      <!-- Дата -->
-      <td class="muted">{{ t.date or '—' }}</td>
-
-      <!-- Символ -->
+    {% for t in closed_trades %}
+    {% set row_class = 'row-win' if t.closed_pnl and t.closed_pnl > 0 else ('row-loss' if t.closed_pnl and t.closed_pnl < 0 else '') %}
+    <tr class="{{ row_class }}">
+      <td class="muted">{{ t.closed_time or '—' }}</td>
       <td><strong>{{ t.symbol }}</strong></td>
-
-      <!-- Вход -->
-      <td>{{ t.entry_price | usd }}</td>
-
-      <!-- Стоп % -->
-      <td class="red">{{ t.stop_distance_pct | pct }}</td>
-
-      <!-- TP1 / TP2 -->
-      <td class="muted">
-        {{ t.tp1 | usd }} /
-        {{ t.tp2 | usd }}
+      <td class="muted">{{ t.side | position_side }}</td>
+      <td>{{ t.qty }}</td>
+      <td>{{ t.avg_entry_price | usd }}</td>
+      <td>{{ t.avg_exit_price | usd }}</td>
+      <td class="{{ t.closed_pnl | sign_class }}">
+        {% if t.closed_pnl >= 0 %}+{% endif %}{{ t.closed_pnl | usd }}
       </td>
-
-      <!-- Позиция (условная стоимость) -->
-      <td>{{ t.position_notional | usd }}</td>
-
-      <!-- Статус -->
-      <td>
-        {% if t.status == 'open' %}
-          <span class="badge badge-open">● Открыта</span>
-        {% elif t.result_r and t.result_r > 0 %}
-          <span class="badge badge-win">Победа</span>
-        {% else %}
-          <span class="badge badge-closed">Закрыта</span>
-        {% endif %}
-      </td>
-
-      <!-- Цена текущая (open) / цена выхода (closed) -->
-      <td id="price-{{ t.id }}">
-        {% if t.status == 'open' %}
-          <span class="muted">—</span>
-        {% else %}
-          {{ t.exit_price | usd }}
-        {% endif %}
-      </td>
-
-      <!-- P&L $ -->
-      <td id="pnl-{{ t.id }}" class="{{ t.result_usd | sign_class }}">
-        {% if t.result_usd is not none %}
-          {% if t.result_usd >= 0 %}+{% endif %}{{ t.result_usd | usd }}
-        {% elif t.status == 'open' %}
-          <span class="muted" id="unr-{{ t.id }}">—</span>
-        {% else %}
-          <span class="muted">—</span>
-        {% endif %}
-      </td>
-
-      <!-- R -->
-      <td class="{{ t.result_r | sign_class }}">
-        {{ t.result_r | r_fmt }}
-      </td>
-
-      <!-- Тип выхода -->
-      <td class="muted">{{ t.exit_type or '—' }}</td>
-
     </tr>
     {% endfor %}
   </tbody>
 </table>
 </div>
-
 {% else %}
-<p class="muted">Сделок пока нет. Запустите <code>trade_entry.py</code> для открытия первой сделки.</p>
+<p class="muted">Закрытых сделок пока нет. Запустите <code>sync_account_pnl.py --backfill</code>, чтобы загрузить историю с Bybit.</p>
 {% endif %}
 
 {% endblock %}
 
 <!-- ═══════════════════════════════════════════
-     JavaScript: авто-обновление открытых сделок
+     JavaScript: открытые позиции + баланс
 ════════════════════════════════════════════ -->
 {% block scripts %}
-{% if stats.open_count > 0 %}
 <script>
-  /**
-   * Опрашивает /api/live каждые 30 секунд.
-   * Обновляет цену и unrealized PnL для открытых сделок без перезагрузки.
-   */
-  function refreshOpenTrades() {
-    fetch('/api/live')
+  // ── Открытые позиции (весь аккаунт, не только сделки бота) ──
+  function refreshOpenPositions() {
+    fetch('/api/open-positions')
       .then(r => r.json())
-      .then(data => {
-        data.forEach(t => {
-          const priceEl = document.getElementById('price-' + t.id);
-          const unrEl   = document.getElementById('unr-'   + t.id);
+      .then(d => {
+        const body = document.getElementById('open-positions-body');
+        const hint = document.getElementById('open-count-hint');
+        const hintText = document.getElementById('open-count-text');
+        if (!d.ok || !d.positions || d.positions.length === 0) {
+          body.innerHTML = '<tr><td colspan="7" class="muted">Открытых позиций нет</td></tr>';
+          hint.hidden = true;
+          return;
+        }
+        hint.hidden = false;
+        hintText.textContent = d.positions.length + ' открытых';
 
-          if (priceEl) {
-            priceEl.textContent = '$' + t.price.toFixed(4);
-          }
-          if (unrEl) {
-            const sign = t.unrealized >= 0 ? '+' : '';
-            unrEl.textContent = sign + '$' + t.unrealized.toFixed(2);
-            unrEl.className   = t.unrealized >= 0 ? 'green' : 'red';
-          }
-        });
+        body.innerHTML = d.positions.map(p => {
+          const pnlSign = p.unrealized >= 0 ? '+' : '';
+          const pnlCls  = p.unrealized >= 0 ? 'green' : 'red';
+          return `<tr class="row-open">
+            <td><strong>${p.symbol}</strong></td>
+            <td class="muted">${p.side || '—'}</td>
+            <td>${p.qty}</td>
+            <td>$${Number(p.entry).toFixed(4)}</td>
+            <td>$${Number(p.mark_price).toFixed(4)}</td>
+            <td class="${pnlCls}">${pnlSign}$${Math.abs(p.unrealized).toFixed(2)}</td>
+            <td class="muted">${p.leverage || '—'}x</td>
+          </tr>`;
+        }).join('');
       })
-      .catch(() => { /* тихо игнорируем ошибки сети */ });
+      .catch(() => {});
   }
 
-  // Первый запрос сразу при загрузке страницы
-  refreshOpenTrades();
-  // Затем каждые 30 секунд
-  setInterval(refreshOpenTrades, 30000);
+  // ── Обновление баланса ──
+  function refreshBalance() {
+    fetch('/api/balance')
+      .then(r => r.json())
+      .then(d => {
+        if (!d.ok) return;
+        const sign = v => v >= 0 ? '+' : '-';
+        const cls  = v => v >= 0 ? 'green' : 'red';
+
+        const eq  = document.getElementById('bal-equity');
+        const av  = document.getElementById('bal-available');
+        const mg  = document.getElementById('bal-margin');
+        const unr = document.getElementById('bal-unrealized');
+
+        if (eq)  { eq.textContent  = '$' + d.equity.toFixed(2); }
+        if (av)  { av.textContent  = '$' + d.available.toFixed(2);
+                   av.className    = 'balance-value ' + (d.available < 10 ? 'red' : 'green'); }
+        if (mg)  { mg.textContent  = '$' + d.used_margin.toFixed(2); }
+        if (unr) { unr.textContent = sign(d.unrealized) + '$' + Math.abs(d.unrealized).toFixed(2);
+                   unr.className   = 'balance-value ' + cls(d.unrealized); }
+      })
+      .catch(() => {});
+  }
+
+  refreshOpenPositions();
+  refreshBalance();
+  setInterval(refreshOpenPositions, 30000);
+  setInterval(refreshBalance, 30000);
 </script>
-{% endif %}
 {% endblock %}

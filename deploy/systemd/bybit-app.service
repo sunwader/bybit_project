@@ -1,0 +1,15 @@
+[Unit]
+Description=Bybit Trade Journal
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/bybit_project
+ExecStart=/usr/bin/python3 /root/bybit_project/app.py
+Restart=always
+RestartSec=5
+StandardOutput=append:/root/bybit_project/app.log
+StandardError=append:/root/bybit_project/app.log
+
+[Install]
+WantedBy=multi-user.target

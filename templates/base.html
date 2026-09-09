@@ -158,6 +158,36 @@
     .badge-win    { background: var(--green-dim);      color: var(--green); border: 1px solid rgba(63,185,80,0.3); }
     .badge-loss   { background: var(--red-dim);        color: var(--red);   border: 1px solid rgba(248,81,73,0.3); }
 
+    /* ── Панель баланса ────────────────────────── */
+    .balance-bar {
+      display: flex;
+      gap: 0;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      margin-bottom: 20px;
+      overflow: hidden;
+    }
+    .balance-item {
+      flex: 1;
+      padding: 12px 20px;
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .balance-item:last-child { border-right: none; }
+    .balance-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--muted);
+    }
+    .balance-value {
+      font-size: 18px;
+      font-weight: 700;
+    }
+
     /* ── Блок параметров сделки ─────────────────── */
     .params-grid {
       display: grid;
@@ -231,6 +261,32 @@
     .btn-primary { background: var(--blue);    color: #fff; }
     .btn-back    { background: var(--surface2); color: var(--muted); border: 1px solid var(--border); }
 
+    /* ── Формы (движение капитала и т.п.) ───────── */
+    .cashflow-form {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+      margin-bottom: 20px;
+    }
+    .cashflow-form select,
+    .cashflow-form input[type="text"],
+    .cashflow-form input[type="number"] {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      padding: 8px 12px;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    .cashflow-form select:focus,
+    .cashflow-form input:focus { border-color: var(--blue); }
+    .cashflow-form input[type="number"] { width: 140px; }
+    .cashflow-form input[type="text"]   { flex: 1; min-width: 160px; }
+
     /* ── Live-обновление ────────────────────────── */
     .live-dot {
       display: inline-block;
@@ -277,6 +333,7 @@
     <div class="nav-brand">Bull Market <span>Breakout</span> System</div>
     <div class="nav-links">
       <a href="/">Журнал</a>
+      <a href="/capital">Капитал</a>
     </div>
   </nav>
 
