@@ -1,0 +1,114 @@
+{% extends "base.html" %}
+{% block title %}Trade Journal — Режим{% endblock %}
+
+{% block content %}
+
+<div class="section-header">
+  <h1>BTC-режим</h1>
+</div>
+<p class="muted" style="margin-bottom:20px; max-width: 70ch;">
+  Сравнение сделок бота, честно прошедших BTC-фильтр, против прошедших в обход
+  через RS-override (BTC ниже своего режима, но альткоин опережает его).
+  Считается только по сделкам бота — {{ stats.total_closed }} закрытых
+  {%- if stats.unclassified %}, из них {{ stats.unclassified }} без пометки режима{% endif %}.
+</p>
+
+<!-- ═══════════════════════════════════════════
+     Сравнение групп
+════════════════════════════════════════════ -->
+<div class="stats-grid" style="grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));">
+
+  <div class="stat-card">
+    <div class="stat-label">BTC-фильтр пройден</div>
+    <div class="stat-value">{{ stats.btc_ok.n }} сделок</div>
+    <div class="stat-sub">{{ stats.btc_ok.wins }}В / {{ stats.btc_ok.losses }}П</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Win Rate</div>
+    <div class="stat-value {% if stats.btc_ok.win_rate >= 50 %}green{% else %}red{% endif %}">
+      {{ '%.1f'|format(stats.btc_ok.win_rate) }}%
+    </div>
+    <div class="stat-sub">честный вход</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Profit Factor</div>
+    <div class="stat-value {% if stats.btc_ok.profit_factor >= 1 %}green{% else %}red{% endif %}">
+      {{ stats.btc_ok.profit_factor_str }}
+    </div>
+    <div class="stat-sub">avg R {{ stats.btc_ok.avg_r | r_fmt }}</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Итого $</div>
+    <div class="stat-value {{ stats.btc_ok.total_usd | sign_class }}">
+      {% if stats.btc_ok.total_usd >= 0 %}+{% endif %}{{ stats.btc_ok.total_usd | usd }}
+    </div>
+    <div class="stat-sub">честный вход</div>
+  </div>
+
+  <div class="stat-card" style="border-color: var(--yellow);">
+    <div class="stat-label">RS-override</div>
+    <div class="stat-value">{{ stats.rs_override.n }} сделок</div>
+    <div class="stat-sub">{{ stats.rs_override.wins }}В / {{ stats.rs_override.losses }}П</div>
+  </div>
+  <div class="stat-card" style="border-color: var(--yellow);">
+    <div class="stat-label">Win Rate</div>
+    <div class="stat-value {% if stats.rs_override.win_rate >= 50 %}green{% else %}red{% endif %}">
+      {{ '%.1f'|format(stats.rs_override.win_rate) }}%
+    </div>
+    <div class="stat-sub">BTC-фильтр обойдён</div>
+  </div>
+  <div class="stat-card" style="border-color: var(--yellow);">
+    <div class="stat-label">Profit Factor</div>
+    <div class="stat-value {% if stats.rs_override.profit_factor >= 1 %}green{% else %}red{% endif %}">
+      {{ stats.rs_override.profit_factor_str }}
+    </div>
+    <div class="stat-sub">avg R {{ stats.rs_override.avg_r | r_fmt }}</div>
+  </div>
+  <div class="stat-card" style="border-color: var(--yellow);">
+    <div class="stat-label">Итого $</div>
+    <div class="stat-value {{ stats.rs_override.total_usd | sign_class }}">
+      {% if stats.rs_override.total_usd >= 0 %}+{% endif %}{{ stats.rs_override.total_usd | usd }}
+    </div>
+    <div class="stat-sub">BTC-фильтр обойдён</div>
+  </div>
+
+</div>
+
+<hr class="divider">
+
+<!-- ═══════════════════════════════════════════
+     Помесячная динамика
+════════════════════════════════════════════ -->
+<h2>По месяцам</h2>
+{% if stats.by_month %}
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>Месяц</th>
+      <th>BTC-фильтр</th>
+      <th>RS-override</th>
+      <th>Доля RS-override</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for month, d in stats.by_month.items() | sort(reverse=true) %}
+    {% set total = d.btc_ok + d.rs_override + d.unknown %}
+    {% set rs_share = (d.rs_override / total * 100) if total else 0 %}
+    <tr>
+      <td><strong>{{ month }}</strong></td>
+      <td>{{ d.btc_ok }}</td>
+      <td>{{ d.rs_override }}</td>
+      <td class="{% if rs_share >= 70 %}red{% elif rs_share >= 30 %}muted{% else %}green{% endif %}">
+        {{ '%.0f'|format(rs_share) }}%
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p class="muted">Данных пока нет.</p>
+{% endif %}
+
+{% endblock %}

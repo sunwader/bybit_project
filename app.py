@@ -173,6 +173,88 @@ def calculate_account_stats(account_pnl: list[dict], net_deposited: float = 0.0)
     }
 
 
+def classify_regime(btc_regime: str | None) -> str:
+    """
+    Определить, прошла ли сделка честный BTC-фильтр или пошла в обход через
+    RS-override — по тексту, который trade_entry.py/scanner.py пишут в
+    btc_regime при входе (см. check_btc_filter/check_relative_strength).
+    """
+    if not btc_regime:
+        return "unknown"
+    r = btc_regime.lower()
+    if "rs-override" in r or "пропущен" in r:
+        return "rs_override"
+    if "btc ok" in r:
+        return "btc_ok"
+    return "unknown"
+
+
+def _regime_group_stats(trades: list[dict]) -> dict:
+    """Win rate/PF/avg R/итог для одной группы сделок (btc_ok или rs_override)."""
+    if not trades:
+        return {
+            "n": 0, "wins": 0, "losses": 0, "win_rate": 0.0,
+            "profit_factor": 0.0, "profit_factor_str": "—",
+            "avg_r": 0.0, "total_usd": 0.0,
+        }
+    wins   = [t for t in trades if float(t["result_r"]) > 0]
+    losses = [t for t in trades if float(t["result_r"]) <= 0]
+    gp = sum(float(t["result_usd"]) for t in wins)
+    gl = abs(sum(float(t["result_usd"]) for t in losses))
+    if gl > 0:
+        pf, pf_str = gp / gl, f"{gp / gl:.2f}"
+    elif gp > 0:
+        pf, pf_str = 999, "∞"
+    else:
+        pf, pf_str = 0.0, "0.00"
+    return {
+        "n":                 len(trades),
+        "wins":              len(wins),
+        "losses":            len(losses),
+        "win_rate":          len(wins) / len(trades) * 100,
+        "profit_factor":     pf,
+        "profit_factor_str": pf_str,
+        "avg_r":             sum(float(t["result_r"]) for t in trades) / len(trades),
+        "total_usd":         sum(float(t["result_usd"]) for t in trades),
+    }
+
+
+def calculate_regime_stats(trades: list[dict]) -> dict:
+    """
+    Разбить закрытые сделки БОТА (таблица trades, не весь аккаунт) на честно
+    прошедшие BTC-фильтр и прошедшие через RS-override, посчитать статистику
+    по каждой группе плюс помесячное распределение — чтобы видеть, в каком
+    режиме сейчас находится рынок и как это отражается на качестве сделок.
+    """
+    closed = [
+        t for t in trades
+        if t.get("status") == "closed"
+        and t.get("result_r") is not None
+        and t.get("result_usd") is not None
+    ]
+    for t in closed:
+        t["_regime"] = classify_regime(t.get("btc_regime"))
+
+    btc_ok      = [t for t in closed if t["_regime"] == "btc_ok"]
+    rs_override = [t for t in closed if t["_regime"] == "rs_override"]
+
+    by_month: dict[str, dict] = {}
+    for t in closed:
+        month = (t.get("date") or "")[:7]
+        if not month:
+            continue
+        row = by_month.setdefault(month, {"btc_ok": 0, "rs_override": 0, "unknown": 0})
+        row[t["_regime"]] += 1
+
+    return {
+        "btc_ok":      _regime_group_stats(btc_ok),
+        "rs_override": _regime_group_stats(rs_override),
+        "by_month":    dict(sorted(by_month.items())),
+        "total_closed": len(closed),
+        "unclassified": len(closed) - len(btc_ok) - len(rs_override),
+    }
+
+
 # ══════════════════════════════════════════════
 # Маршруты
 # ══════════════════════════════════════════════
@@ -217,6 +299,19 @@ def save_notes(trade_id: int):
     notes = request.form.get("notes", "").strip()
     update_trade(trade_id, {"notes": notes})
     return redirect(url_for("trade_detail", trade_id=trade_id))
+
+
+@app.route("/regime")
+def regime():
+    """
+    Вкладка «Режим»: сравнение сделок бота, честно прошедших BTC-фильтр,
+    против прошедших в обход через RS-override, плюс помесячная динамика.
+    Считается только по сделкам бота (таблица trades) — R и risk_amount
+    для остальной истории аккаунта не определены.
+    """
+    trades = get_all_trades()
+    stats = calculate_regime_stats(trades)
+    return render_template("regime.html", stats=stats)
 
 
 @app.route("/capital")
