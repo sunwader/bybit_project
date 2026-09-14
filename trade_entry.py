@@ -41,6 +41,11 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 # Риск на сделку (0.0075 = 0.75% от баланса)
 RISK_PCT = float(os.getenv("RISK_PCT", "0.0075"))
 
+# Множитель риска для сделок через RS-override (BTC-фильтр обойдён) —
+# статистически такие сделки убыточнее (см. анализ по btc_regime),
+# поэтому позиция на них по умолчанию вдвое меньше.
+RS_OVERRIDE_RISK_MULT = float(os.getenv("RS_OVERRIDE_RISK_MULT", "0.5"))
+
 # Максимальная доля баланса, отведённая под маржу одной позиции
 MAX_MARGIN_PCT = float(os.getenv("MAX_MARGIN_PCT", "0.10"))
 
@@ -729,8 +734,9 @@ def main() -> None:
     print(f"  TP1 (+2R):      ${tp1:.4f}")
     print(f"  TP2 (+4R):      ${tp2:.4f}")
 
-    # Размер позиции от риска 0.75% баланса
-    risk_amount = balance * RISK_PCT
+    # Размер позиции от риска (0.75% баланса, вдвое меньше на RS-override)
+    effective_risk_pct = RISK_PCT * (RS_OVERRIDE_RISK_MULT if args.rs_override else 1.0)
+    risk_amount = balance * effective_risk_pct
     qty_raw     = risk_amount / stop_distance
     qty_total   = round_qty(qty_raw, qty_step)
 
@@ -739,7 +745,9 @@ def main() -> None:
     required_margin   = position_notional / LEVERAGE
     margin_pct        = required_margin / balance
 
-    print(f"\n  Риск:           ${risk_amount:.2f}  ({RISK_PCT:.2%} баланса)")
+    if args.rs_override:
+        print(f"\n  [i] RS-override: риск снижен ×{RS_OVERRIDE_RISK_MULT:.2g} ({RISK_PCT:.2%} → {effective_risk_pct:.2%})")
+    print(f"\n  Риск:           ${risk_amount:.2f}  ({effective_risk_pct:.2%} баланса)")
     print(f"  Размер:         {qty_total} контрактов")
     print(f"  Условная ст-ть: ${position_notional:,.2f}")
     print(f"  Маржа (x{LEVERAGE}):    ${required_margin:,.2f}  ({margin_pct:.1%} баланса)")
@@ -817,7 +825,7 @@ def main() -> None:
     print(f"  Плечо:            x{LEVERAGE}")
     print(f"  Маржа:            ${required_margin:,.2f}")
     print(f"  Комиссия (~):     ${commission:.2f}  (0.055% × 2)")
-    print(f"  Риск:             ${risk_amount:.2f}  ({RISK_PCT:.2%})")
+    print(f"  Риск:             ${risk_amount:.2f}  ({effective_risk_pct:.2%})")
     print(f"  Цель TP1 (+2R):   ${risk_amount * 2:.2f}")
     print(f"  Цель TP2 (+4R):   ${risk_amount * 4:.2f}")
     print(f"{'═'*62}")
@@ -1030,7 +1038,7 @@ def main() -> None:
         "leverage":           LEVERAGE,
         "required_margin":    (filled_qty * actual_entry) / LEVERAGE,
         "risk_amount":        risk_amount,
-        "risk_pct":           RISK_PCT,
+        "risk_pct":           effective_risk_pct,
         "tp1":                actual_tp1,
         "tp2":                actual_tp2,
         "trailing_pct":       trailing_pct,

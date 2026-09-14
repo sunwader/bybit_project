@@ -49,7 +49,7 @@ MAX_SPREAD_PCT     = 0.1          # 0.1% спред
 MAX_FUNDING_RATE   = 0.0005       # 0.05% за 8 часов
 
 RS_LOOKBACK       = 24
-RS_MIN_OUTPERFORM = 0.05
+RS_MIN_OUTPERFORM = 0.08
 
 # Ширина стопа (должна вписываться в эти границы)
 STOP_MIN_PCT = 0.06
@@ -301,6 +301,26 @@ def check_symbol_trend(df_1h: pd.DataFrame) -> tuple[bool, str]:
     return True, f"EMA20({ema20:.4f}) > EMA50({ema50:.4f}), цена выше"
 
 
+def check_symbol_trend_4h(session: HTTP, symbol: str) -> tuple[bool, str]:
+    """
+    Дополнительное требование для RS-override: тренд монеты подтверждён не
+    только на шумном 1H (см. check_symbol_trend), но и на 4H — том же
+    таймфрейме, на котором проверяется сам BTC в check_btc_filter().
+    """
+    df_4h = get_klines(session, symbol, "240", limit=60)
+    if len(df_4h) < 55:
+        return False, "Мало 4H-свечей"
+
+    close = df_4h["close"]
+    current = float(close.iloc[-1])
+    ema50 = float(calculate_ema(close, 50).iloc[-1])
+
+    if current <= ema50:
+        return False, f"4H: цена ${current:.4f} ниже EMA50 ${ema50:.4f}"
+
+    return True, f"4H: цена выше EMA50 (${ema50:.4f})"
+
+
 # ══════════════════════════════════════════════
 # BTC-фильтр (вынесен отдельно — проверяется один раз)
 # ══════════════════════════════════════════════
@@ -545,8 +565,22 @@ def scan(
             if not rs_ok:
                 skipped += 1
                 continue
+
+            # RS-override — сигнал слабее честного BTC-фильтра, поэтому
+            # дополнительно требуем тренд монеты и на 4H, не только на
+            # шумном 1H (check_symbol_trend выше это уже проверила).
+            try:
+                trend4h_ok, trend4h_msg = check_symbol_trend_4h(session, symbol)
+                time.sleep(API_DELAY)
+            except Exception as e:
+                skipped += 1
+                continue
+            if not trend4h_ok:
+                skipped += 1
+                continue
+
             rs_override = True
-            log.info(f"  {symbol}: RS OK - {rs_msg}")
+            log.info(f"  {symbol}: RS OK - {rs_msg} | {trend4h_msg}")
 
         # Получаем funding rate
         try:
