@@ -103,56 +103,83 @@ def get_recent_closed_pnl(session: HTTP, symbol: str, limit: int = 50) -> list[d
         return []
 
 
-def find_closing_pnl_for_trade(session: HTTP, trade: dict) -> dict | None:
-    """
-    Найти запись closed_pnl на Bybit, которая соответствует ИМЕННО этой
-    сделке из БД — по совпадению цены входа и по времени (закрытие не может
-    быть раньше открытия). Простой факт, что на символе сейчас снова есть
-    открытая позиция, не означает, что это та же самая сделка — символ мог
-    закрыться и переоткрыться уже несколько раз с тех пор, поэтому сверяться
-    с "сейчас на бирже есть позиция" недостаточно.
-    """
-    symbol      = trade["symbol"]
-    entry_price = float(trade.get("entry_price") or 0)
-    opened_raw  = trade.get("created_at") or f"{trade.get('date', '')} {trade.get('time', '')}"
-
-    opened_dt = None
+def parse_trade_time(raw: str | None) -> datetime | None:
+    """Время входа сделки из БД (created_at в ISO или 'date time') — локальное время сервера."""
+    if not raw:
+        return None
     try:
-        opened_dt = datetime.fromisoformat(opened_raw)
+        return datetime.fromisoformat(raw)
     except (ValueError, TypeError):
         for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
             try:
-                opened_dt = datetime.strptime(opened_raw, fmt)
-                break
+                return datetime.strptime(raw, fmt)
             except (ValueError, TypeError):
                 continue
+    return None
 
-    records = get_recent_closed_pnl(session, symbol, limit=50)
-    candidates = []
+
+def trade_open_time(trade: dict) -> datetime | None:
+    return parse_trade_time(trade.get("created_at")) or parse_trade_time(
+        f"{trade.get('date', '')} {trade.get('time', '')}".strip()
+    )
+
+
+def collect_trade_records(records: list[dict], trade: dict,
+                          next_open: datetime | None = None,
+                          used_ids: set | None = None) -> list[dict]:
+    """
+    Отобрать ВСЕ записи closed_pnl, относящиеся к этой сделке.
+
+    Одна сделка на Bybit — это несколько записей: частичное закрытие по TP1
+    и закрытие runner'а (стоп/трейлинг/ручное). Поэтому берём все, а не одну:
+    - цена входа совпадает со сделкой (в пределах 0.5%);
+    - закрытие не раньше входа сделки;
+    - закрытие раньше входа СЛЕДУЮЩЕЙ сделки по тому же символу (иначе это уже
+      её записи — символ мог переоткрыться по близкой цене).
+    """
+    entry_price = float(trade.get("entry_price") or 0)
+    opened_dt = trade_open_time(trade)
+    out = []
     for r in records:
         try:
             r_entry = float(r.get("avgEntryPrice") or 0)
-            r_created_ms = int(r.get("createdTime") or 0)
+            r_closed_ms = int(r.get("updatedTime") or 0)
         except (TypeError, ValueError):
             continue
-
+        if used_ids is not None and r.get("orderId") in used_ids:
+            continue
         if entry_price and r_entry and abs(r_entry - entry_price) / entry_price > 0.005:
-            continue  # цена входа не совпадает — это другая сделка на этом символе
+            continue
+        if r_closed_ms:
+            r_closed = datetime.fromtimestamp(r_closed_ms / 1000)
+            if opened_dt and r_closed < opened_dt - timedelta(minutes=5):
+                continue
+            if next_open and r_closed >= next_open:
+                continue
+        out.append(r)
+    out.sort(key=lambda r: int(r.get("updatedTime") or 0))
+    return out
 
-        if opened_dt and r_created_ms:
-            r_created = datetime.fromtimestamp(r_created_ms / 1000)
-            if r_created < opened_dt - timedelta(minutes=5):
-                continue  # это закрытие относится к более ранней сделке на символе
 
-        candidates.append(r)
+def find_trade_records(session: HTTP, trade: dict, next_open: datetime | None,
+                       used_ids: set | None = None) -> list[dict]:
+    records = get_recent_closed_pnl(session, trade["symbol"], limit=100)
+    return collect_trade_records(records, trade, next_open, used_ids)
 
-    if not candidates:
-        return None
 
-    # Берём самое раннее подходящее закрытие — это закрытие именно этой сделки,
-    # а не более поздних переоткрытий того же символа.
-    candidates.sort(key=lambda r: int(r.get("updatedTime") or 0))
-    return candidates[0]
+def summarize_records(records: list[dict], fallback_entry: float) -> tuple[float, float, float]:
+    """(суммарный P&L, средневзвешенная цена выхода, цена последнего закрытия)."""
+    pnl = sum(float(r.get("closedPnl") or 0) for r in records)
+    w_sum = q_sum = 0.0
+    for r in records:
+        q = float(r.get("closedSize") or r.get("qty") or 0)
+        px = float(r.get("avgExitPrice") or 0)
+        if q > 0 and px > 0:
+            w_sum += q * px
+            q_sum += q
+    avg_exit = (w_sum / q_sum) if q_sum else fallback_entry
+    last_exit = float(records[-1].get("avgExitPrice") or 0) or avg_exit
+    return pnl, avg_exit, last_exit
 
 
 def determine_exit_type(exit_price: float, entry: float, stop: float,
@@ -167,19 +194,21 @@ def determine_exit_type(exit_price: float, entry: float, stop: float,
     return "manual"
 
 
-def close_trade_from_record(sym: str, t: dict, exit_price: float,
-                             realized_pnl: float | None) -> None:
-    """Закрыть одну сделку в БД по найденным данным о выходе и уведомить в Telegram."""
+def close_trade_from_records(sym: str, t: dict, records: list[dict]) -> None:
+    """
+    Закрыть сделку в БД по ВСЕМ её закрытиям на Bybit (TP1 + runner) и
+    уведомить в Telegram. P&L — сумма по всем записям, цена выхода —
+    средневзвешенная по объёму, тип выхода — по последнему закрытию.
+    """
     trade_id = t["id"]
     entry    = float(t.get("entry_price") or 0)
     stop     = float(t.get("stop_price") or 0)
     tp1      = float(t.get("tp1") or 0)
     tp2      = float(t.get("tp2") or 0)
-    qty      = float(t.get("qty_total") or 0)
     risk_amt = float(t.get("risk_amount") or 1)
 
-    exit_type = determine_exit_type(exit_price, entry, stop, tp1, tp2)
-    pnl = realized_pnl if realized_pnl is not None else (exit_price - entry) * qty
+    pnl, exit_price, last_exit = summarize_records(records, entry)
+    exit_type = determine_exit_type(last_exit, entry, stop, tp1, tp2)
     result_r = round(pnl / risk_amt, 2) if risk_amt else 0.0
 
     update_trade(trade_id, {
@@ -215,49 +244,55 @@ def sync(session: HTTP) -> None:
 
     log.info(f"Проверяю {len(open_trades)} открытых сделок в БД...")
 
-    # Текущие открытые позиции на Bybit — используются только как fallback,
-    # НЕ как единственный критерий "сделка ещё открыта": символ мог
-    # закрыться и переоткрыться заново после того, как бот вошёл в него.
     bybit_positions = get_bybit_positions(session)
     log.info(f"Открытые позиции на Bybit: {list(bybit_positions.keys()) or 'нет'}")
 
-    for t in open_trades:
+    # Момент входа следующей сделки по тому же символу — верхняя граница для
+    # записей закрытия текущей (см. collect_trade_records).
+    opens_by_symbol: dict[str, list[tuple[datetime, int]]] = {}
+    for t in trades:
+        ot = trade_open_time(t)
+        if ot:
+            opens_by_symbol.setdefault(t["symbol"], []).append((ot, t["id"]))
+    for lst in opens_by_symbol.values():
+        lst.sort()
+
+    def next_open_after(t: dict) -> datetime | None:
+        ot = trade_open_time(t)
+        for o, tid in opens_by_symbol.get(t["symbol"], []):
+            if ot and o > ot and tid != t["id"]:
+                return o
+        return None
+
+    used_ids: set = set()
+
+    for t in sorted(open_trades, key=lambda x: trade_open_time(x) or datetime.min):
         sym      = t["symbol"]
         trade_id = t["id"]
         entry    = float(t.get("entry_price") or 0)
 
-        # Ищем закрытие ИМЕННО этой сделки — по совпадению цены входа и
-        # времени, а не по факту "сейчас на символе нет позиции".
-        record = find_closing_pnl_for_trade(session, t)
-
-        if record is not None:
-            exit_price = float(record.get("avgExitPrice", 0)) or entry
-            realized_pnl = float(record.get("closedPnl", 0))
-            log.info(f"{sym} #{trade_id}: найдено закрытие в истории Bybit, синхронизирую...")
-            close_trade_from_record(sym, t, exit_price, realized_pnl)
-            continue
-
-        # Закрытие не нашлось. Проверяем, совпадает ли текущая открытая
-        # позиция на символе (если есть) с нашей записью по цене входа.
+        # 1) Пока позиция ЭТОЙ сделки открыта на бирже — сделка остаётся open,
+        #    даже если TP1 уже частично закрыл её: runner (80%) ещё в игре, и
+        #    monitor.py должен продолжать вести его стоп.
         pos = bybit_positions.get(sym)
         if pos:
             pos_entry = float(pos.get("avgPrice") or 0)
             if entry and pos_entry and abs(pos_entry - entry) / entry < 0.005:
                 log.info(f"{sym} #{trade_id}: позиция ещё открыта (цена входа совпадает), пропускаю")
-            else:
-                log.warning(
-                    f"{sym} #{trade_id}: на символе есть позиция, но по другой цене "
-                    f"входа ({pos_entry} vs {entry}) — исходная сделка, похоже, уже "
-                    f"закрылась, но запись о закрытии не найдена в истории Bybit "
-                    f"(лимит истории?). Оставляю открытой для ручной проверки."
-                )
+                continue
+
+        # 2) Позиция этой сделки плоская — собираем ВСЕ её закрытия (TP1 +
+        #    runner) и закрываем сделку по их сумме.
+        records = find_trade_records(session, t, next_open_after(t), used_ids)
+        if records:
+            used_ids.update(r.get("orderId") for r in records)
+            log.info(f"{sym} #{trade_id}: позиция закрыта, записей закрытия: {len(records)}, синхронизирую...")
+            close_trade_from_records(sym, t, records)
             continue
 
-        # Позиции на символе нет вообще, а закрытие в истории не нашлось —
-        # крайний случай (например, история Bybit не содержит эту запись).
         log.warning(
-            f"{sym} #{trade_id}: позиции нет и закрытие не найдено в истории — "
-            f"оставляю открытой для ручной проверки"
+            f"{sym} #{trade_id}: позиция закрыта, но записей закрытия в истории Bybit "
+            f"не найдено — оставляю открытой для ручной проверки"
         )
 
 
