@@ -10,6 +10,8 @@ Bull Market Breakout System.
     TP1 исполнен (цена >= tp1)     → стоп = вход + 1% (дополнительная защита)
 """
 
+import csv
+import json
 import logging
 import os
 import sys
@@ -37,6 +39,20 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
 # Буфер над входом при переносе стопа в безубыток (0.1%)
 BREAKEVEN_BUFFER = 0.001
+
+# Правило «слабость BTC» (только уведомления, ничего не закрывает):
+# BTC упал на BTC_WEAK_DROP_PCT % и больше за BTC_WEAK_WINDOW_H часов ->
+# позиции ниже BTC_WEAK_KEEP_R рекомендуется срезать, остальным — стоп в
+# безубыток. Подобрано симуляцией на реальных входах (см. историю коммитов).
+BTC_WEAK_DROP_PCT = float(os.getenv("BTC_WEAK_DROP_PCT", "1.0"))
+BTC_WEAK_WINDOW_H = 4
+BTC_WEAK_KEEP_R   = 0.5
+# Эпизод слабости заканчивается, когда падение сократилось до этой доли порога
+BTC_WEAK_RESET_FRAC = 0.5
+
+_BASE_DIR         = os.path.dirname(os.path.abspath(__file__))
+BTC_WEAK_STATE    = os.path.join(_BASE_DIR, "btc_weak_state.json")
+BTC_WEAK_SHADOW   = os.path.join(_BASE_DIR, "btc_weak_shadow.csv")
 
 # ──────────────────────────────────────────────
 # Логирование
@@ -102,6 +118,107 @@ def get_current_stop(session: HTTP, symbol: str) -> float:
 
 
 # ──────────────────────────────────────────────
+# Слабость BTC — только уведомления
+# ──────────────────────────────────────────────
+
+def btc_return_pct(session: HTTP, window_h: int = BTC_WEAK_WINDOW_H) -> float | None:
+    """Изменение цены BTC за window_h часов в % (по закрытиям 5-минутных свечей)."""
+    n = window_h * 12
+    resp = session.get_kline(category="linear", symbol="BTCUSDT", interval="5", limit=n + 5)
+    lst = resp.get("result", {}).get("list", [])  # свежие свечи первыми
+    if len(lst) <= n:
+        return None
+    now_close, then_close = float(lst[0][4]), float(lst[n][4])
+    return (now_close / then_close - 1) * 100 if then_close else None
+
+
+def advise_for_trade(t: dict, price: float) -> tuple[float, str]:
+    """(результат в R сейчас, рекомендация) для открытой сделки."""
+    entry    = float(t.get("entry_price") or 0)
+    risk_pct = float(t.get("stop_distance_pct") or 0.06)
+    r_now = (price - entry) / (entry * risk_pct) if entry and risk_pct else 0.0
+    if r_now < BTC_WEAK_KEEP_R:
+        return r_now, f"срезать (ниже +{BTC_WEAK_KEEP_R:g}R)"
+    if float(t.get("stop_price") or 0) >= entry * (1 + BREAKEVEN_BUFFER):
+        return r_now, "стоп уже в безубытке — держать"
+    return r_now, "стоп в безубыток"
+
+
+def _load_weak_state() -> dict:
+    try:
+        with open(BTC_WEAK_STATE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"active": False, "notified": []}
+
+
+def _save_weak_state(state: dict) -> None:
+    with open(BTC_WEAK_STATE, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+
+
+def btc_weakness_check(session: HTTP, open_trades: list[dict]) -> None:
+    """
+    Если BTC упал на BTC_WEAK_DROP_PCT % и больше за BTC_WEAK_WINDOW_H часов —
+    один раз на эпизод (для каждой сделки) шлём в Telegram рекомендацию и
+    пишем срабатывание в btc_weak_shadow.csv для последующей сверки с
+    реальным исходом. Ничего на бирже не меняет.
+    """
+    ret = btc_return_pct(session)
+    if ret is None:
+        log.warning("BTC-слабость: недостаточно свечей BTC")
+        return
+
+    state    = _load_weak_state()
+    notified = set(state.get("notified", []))
+    weak     = ret <= -BTC_WEAK_DROP_PCT
+
+    if not weak:
+        if state.get("active") and ret > -BTC_WEAK_DROP_PCT * BTC_WEAK_RESET_FRAC:
+            log.info(f"BTC-слабость закончилась (BTC {ret:+.2f}% за {BTC_WEAK_WINDOW_H}ч)")
+            _save_weak_state({"active": False, "notified": []})
+        return
+
+    fresh = [t for t in open_trades if t["id"] not in notified]
+    if not fresh:
+        return
+
+    tickers = session.get_tickers(category="linear").get("result", {}).get("list", [])
+    prices  = {x["symbol"]: float(x["lastPrice"]) for x in tickers if x.get("lastPrice")}
+
+    lines, rows, done = [], [], set()
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for t in fresh:
+        price = prices.get(t["symbol"])
+        if not price:
+            continue
+        r_now, action = advise_for_trade(t, price)
+        lines.append(f"• <b>{t['symbol']}</b>: {r_now:+.1f}R → {action}")
+        rows.append([now, f"{ret:.2f}", t["id"], t["symbol"], t.get("entry_price"), price,
+                     f"{r_now:.2f}", action])
+        done.add(t["id"])
+
+    if not lines:
+        return
+
+    log.info(f"BTC-слабость: BTC {ret:+.2f}% за {BTC_WEAK_WINDOW_H}ч, рекомендаций: {len(lines)}")
+    tg_send(
+        f"⚠️ <b>BTC {ret:+.2f}% за {BTC_WEAK_WINDOW_H}ч</b> — слабость рынка "
+        f"(порог −{BTC_WEAK_DROP_PCT:g}%)\n" + "\n".join(lines) +
+        "\n<i>Это подсказка — ничего не закрыто автоматически.</i>"
+    )
+
+    new_file = not os.path.exists(BTC_WEAK_SHADOW)
+    with open(BTC_WEAK_SHADOW, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if new_file:
+            w.writerow(["time", "btc_ret_pct", "trade_id", "symbol", "entry", "price", "r_now", "advice"])
+        w.writerows(rows)
+
+    _save_weak_state({"active": True, "notified": sorted(notified | done)})
+
+
+# ──────────────────────────────────────────────
 # Основная логика
 # ──────────────────────────────────────────────
 
@@ -114,6 +231,12 @@ def check_and_move_stops(session: HTTP) -> None:
         return
 
     log.info(f"Проверяю {len(open_trades)} открытых позиций...")
+
+    # Сбой этой подсказки не должен мешать управлению стопами ниже.
+    try:
+        btc_weakness_check(session, open_trades)
+    except Exception as e:
+        log.warning(f"BTC-слабость: ошибка проверки — {e}")
 
     for t in open_trades:
         symbol     = t.get("symbol")
