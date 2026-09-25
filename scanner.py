@@ -51,6 +51,12 @@ MAX_FUNDING_RATE   = 0.0005       # 0.05% за 8 часов
 RS_LOOKBACK       = 24
 RS_MIN_OUTPERFORM = 0.08
 
+# Импульс BTC на входе: если BTC упал на BTC_ENTRY_SKIP_PCT % и больше за
+# 4 часа — новые входы приостанавливаются (при -SKIP..0% trade_entry.py
+# дополнительно вдвое режет риск). Ретро на реальных входах: средний
+# результат входов при BTC 4ч < 0 отрицательный, при >= 0 — положительный.
+BTC_ENTRY_SKIP_PCT = float(os.getenv("BTC_ENTRY_SKIP_PCT", "0.5"))
+
 # Ширина стопа (должна вписываться в эти границы)
 STOP_MIN_PCT = 0.06
 STOP_MAX_PCT = 0.15
@@ -459,18 +465,45 @@ def score_candidate(c: Candidate) -> float:
 # Основная логика сканирования
 # ══════════════════════════════════════════════
 
+def btc_return_4h(session: HTTP) -> float | None:
+    """Изменение цены BTC за последние 4 часа, % (по закрытиям 5-минутных свечей)."""
+    try:
+        df = get_klines(session, "BTCUSDT", "5", limit=60)
+    except Exception as e:
+        log.warning(f"BTC 4ч: не удалось получить свечи — {e}")
+        return None
+    if len(df) < 50:
+        return None
+    close = df["close"]
+    return (float(close.iloc[-1]) / float(close.iloc[-49]) - 1) * 100
+
+
 def scan(
     session: HTTP,
     min_volume: float = MIN_VOLUME_USD,
     top_n: int = 5,
+    btc_gate: bool = True,
 ) -> list[Candidate]:
     """
     Сканировать все фьючерсы и вернуть список кандидатов.
+    btc_gate=False отключает приостановку входов при слабости BTC (для
+    ручных разведочных запусков).
     """
     print("\n" + "═" * 64)
     print("  BYBIT FUTURES SCANNER  |  Bull Market Breakout System")
     print("═" * 64)
     print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+
+    # ── Импульс BTC: при сильной слабости новые входы приостановлены ──
+    btc4h = btc_return_4h(session)
+    if btc4h is not None:
+        print(f"\n  BTC за 4ч: {btc4h:+.2f}%")
+        if btc_gate and btc4h <= -BTC_ENTRY_SKIP_PCT:
+            msg = (f"BTC {btc4h:+.2f}% за 4ч <= -{BTC_ENTRY_SKIP_PCT:g}% — "
+                   f"входы приостановлены")
+            print(f"  [✗] {msg}")
+            log.info(msg)
+            return []
 
     # ── BTC-фильтр (один раз для всех) ──
     print("\n  Проверка BTC-режима...", end="", flush=True)
@@ -716,6 +749,10 @@ def main() -> None:
         "--dry-run", action="store_true",
         help="Только вывести кандидатов, не открывать сделки"
     )
+    parser.add_argument(
+        "--no-btc-gate", action="store_true",
+        help="Не приостанавливать входы при слабости BTC (только для ручной разведки)"
+    )
     args = parser.parse_args()
 
     session = create_session()
@@ -732,6 +769,7 @@ def main() -> None:
         session,
         min_volume=args.min_vol * 1_000_000,
         top_n=args.top,
+        btc_gate=not args.no_btc_gate,
     )
 
     # Вывод результатов

@@ -46,6 +46,10 @@ RISK_PCT = float(os.getenv("RISK_PCT", "0.0075"))
 # поэтому позиция на них по умолчанию вдвое меньше.
 RS_OVERRIDE_RISK_MULT = float(os.getenv("RS_OVERRIDE_RISK_MULT", "0.5"))
 
+# Множитель риска, если BTC за последние 4 часа в минусе (сильная слабость,
+# ниже -BTC_ENTRY_SKIP_PCT, до сюда не доходит — сканер не выдаёт кандидатов).
+BTC_ENTRY_RISK_MULT = float(os.getenv("BTC_ENTRY_RISK_MULT", "0.5"))
+
 # Максимальная доля баланса, отведённая под маржу одной позиции
 MAX_MARGIN_PCT = float(os.getenv("MAX_MARGIN_PCT", "0.10"))
 
@@ -520,6 +524,29 @@ def wait_for_fill(
     return 0.0, 0.0
 
 
+def get_btc_return_4h(session: HTTP) -> float | None:
+    """Изменение цены BTC за 4 часа, % (закрытия 5-минутных свечей). None при сбое."""
+    try:
+        resp = session.get_kline(category="linear", symbol="BTCUSDT", interval="5", limit=53)
+        lst = resp["result"]["list"]  # свежие свечи первыми
+        if len(lst) < 50:
+            return None
+        return (float(lst[0][4]) / float(lst[48][4]) - 1) * 100
+    except Exception as e:
+        log.warning(f"BTC за 4ч: не удалось получить свечи — {e}")
+        return None
+
+
+def compute_effective_risk_pct(rs_override: bool, btc4h: float | None) -> float:
+    """Риск на сделку: базовый, ×RS-множитель для RS-override, ×BTC-множитель при BTC 4ч < 0."""
+    pct = RISK_PCT
+    if rs_override:
+        pct *= RS_OVERRIDE_RISK_MULT
+    if btc4h is not None and btc4h < 0:
+        pct *= BTC_ENTRY_RISK_MULT
+    return pct
+
+
 def get_open_position(session: HTTP, symbol: str) -> dict | None:
     """
     Получить текущую открытую позицию по символу напрямую с Bybit.
@@ -735,7 +762,9 @@ def main() -> None:
     print(f"  TP2 (+4R):      ${tp2:.4f}")
 
     # Размер позиции от риска (0.75% баланса, вдвое меньше на RS-override)
-    effective_risk_pct = RISK_PCT * (RS_OVERRIDE_RISK_MULT if args.rs_override else 1.0)
+    btc4h = get_btc_return_4h(session)
+    btc_weak = btc4h is not None and btc4h < 0
+    effective_risk_pct = compute_effective_risk_pct(args.rs_override, btc4h)
     risk_amount = balance * effective_risk_pct
     qty_raw     = risk_amount / stop_distance
     qty_total   = round_qty(qty_raw, qty_step)
@@ -746,7 +775,12 @@ def main() -> None:
     margin_pct        = required_margin / balance
 
     if args.rs_override:
-        print(f"\n  [i] RS-override: риск снижен ×{RS_OVERRIDE_RISK_MULT:.2g} ({RISK_PCT:.2%} → {effective_risk_pct:.2%})")
+        print(f"\n  [i] RS-override: риск ×{RS_OVERRIDE_RISK_MULT:.2g}")
+    if btc4h is not None:
+        note = f"риск ×{BTC_ENTRY_RISK_MULT:.2g}" if btc_weak else "без снижения риска"
+        print(f"  [i] BTC за 4ч: {btc4h:+.2f}% — {note}")
+    if effective_risk_pct != RISK_PCT:
+        print(f"  [i] Итоговый риск: {RISK_PCT:.2%} → {effective_risk_pct:.2%}")
     print(f"\n  Риск:           ${risk_amount:.2f}  ({effective_risk_pct:.2%} баланса)")
     print(f"  Размер:         {qty_total} контрактов")
     print(f"  Условная ст-ть: ${position_notional:,.2f}")
@@ -1046,7 +1080,7 @@ def main() -> None:
         "qty_tp1":            qty_tp1_a,
         "qty_tp2":            qty_tp2_a,
         "qty_runner":         qty_runner_a,
-        "btc_regime":         btc_msg,
+        "btc_regime":         btc_msg + (f" | BTC4h {btc4h:+.2f}%" if btc4h is not None else ""),
         "volume_24h":         volume_24h,
         "open_interest":      open_interest,
         "spread":             spread_pct,
