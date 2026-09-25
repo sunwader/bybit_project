@@ -3,11 +3,13 @@ monitor.py — мониторинг открытых позиций.
 Bull Market Breakout System.
 
 Запускается каждые 5 минут через systemd.
-Переносит стоп в безубыток когда позиция достигает +1R прибыли.
+Подтягивает стоп по ступеням прибыли (STOP_LADDER) и держит нативный трейлинг.
 
 Логика:
-    1R достигнут (прибыль >= риск) → стоп = вход + 0.1% (буфер)
-    TP1 исполнен (цена >= tp1)     → стоп = вход + 1% (дополнительная защита)
+    +1R    → стоп = вход + 0.1% (безубыток)
+    +1.25R → стоп на +0.25R,  +1.5R → +0.5R
+    +2R → +1R,  +3R → +2R,  +4R → +3R
+    Трейлинг запускается и тогда, когда стоп уже выставлен вручную.
 """
 
 import csv
@@ -39,6 +41,13 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
 # Буфер над входом при переносе стопа в безубыток (0.1%)
 BREAKEVEN_BUFFER = 0.001
+
+# Ступени стопа: (прибыль, R) -> (уровень стопа, R от входа), от старшей к младшей.
+# До первой ступени (от +1R) стоп стоит в безубытке. Ступени +1.25R и +1.5R
+# закрывают «мёртвую зону» между +1R и TP1 (+2R): по симуляции на реальных
+# входах ~28% сделок доходили туда и отдавали прибыль обратно в ноль.
+# Ступень плотнее (+1.75R -> +0.75R) уже вредит — стоп выбивает runner'ы.
+STOP_LADDER = ((4.0, 3.0), (3.0, 2.0), (2.0, 1.0), (1.5, 0.5), (1.25, 0.25))
 
 # Правило «слабость BTC» (только уведомления, ничего не закрывает):
 # BTC упал на BTC_WEAK_DROP_PCT % и больше за BTC_WEAK_WINDOW_H часов ->
@@ -115,6 +124,49 @@ def get_current_stop(session: HTTP, symbol: str) -> float:
     except Exception:
         pass
     return 0.0
+
+
+def get_trailing_stop(session: HTTP, symbol: str) -> float:
+    """Дистанция нативного трейлинг-стопа позиции на Bybit (0 — не задан)."""
+    try:
+        resp = session.get_positions(category="linear", symbol=symbol)
+        pos  = resp.get("result", {}).get("list", [])
+        if pos:
+            return float(pos[0].get("trailingStop") or 0)
+    except Exception:
+        pass
+    return 0.0
+
+
+def ladder_target(profit_in_r: float) -> tuple[float, str]:
+    """(целевой стоп в R от входа, причина) для прибыли >= +1R. 0.0 = безубыток."""
+    for pr, sr in STOP_LADDER:
+        if profit_in_r >= pr:
+            return sr, f"+{profit_in_r:.1f}R → стоп на +{sr:g}R"
+    return 0.0, "+1R достигнут → безубыток"
+
+
+def ensure_native_trailing(session: HTTP, symbol: str, entry: float,
+                           trailing_pct: float, tick_size: float) -> None:
+    """
+    Запустить нативный трейлинг-стоп, если он ещё не задан. Нужно, когда стоп
+    уже выставлен на нужном (или более высоком) уровне — например, подтянут
+    вручную: обычный путь включает трейлинг только вместе с переносом стопа.
+    Стоп-лосс не трогаем, только добавляем трейлинг.
+    """
+    try:
+        if get_trailing_stop(session, symbol) > 0:
+            return
+        distance = round_price(entry * trailing_pct, tick_size)
+        session.set_trading_stop(
+            category="linear",
+            symbol=symbol,
+            trailingStop=str(distance),
+            positionIdx=0,
+        )
+        log.info(f"  ✓ {symbol}: нативный трейлинг запущен (дистанция {distance})")
+    except Exception as e:
+        log.warning(f"  {symbol}: не удалось запустить трейлинг — {e}")
 
 
 # ──────────────────────────────────────────────
@@ -273,35 +325,30 @@ def check_and_move_stops(session: HTTP) -> None:
         if profit_usd < one_r_usd:
             log.info(f"  → +1R не достигнут (прибыль ${profit_usd:.2f} < риск ${one_r_usd:.2f})")
             continue
-        # Ступени: +1R→BE, +2R→+1R, +3R→+2R, +4R→+3R
+        # Ступени (см. STOP_LADDER): от +1R безубыток, дальше подтягиваем по таблице
         tick_size = get_tick_size(session, symbol)
         if tick_size == 0:
             tick_size = 0.0001
         profit_in_r = profit_usd / one_r_usd if one_r_usd > 0 else 0
-        if profit_in_r >= 4:
-            new_stop = round_price(entry * (1 + 3 * risk_pct), tick_size)
-            reason   = f"+{profit_in_r:.1f}R → стоп на +3R"
-        elif profit_in_r >= 3:
-            new_stop = round_price(entry * (1 + 2 * risk_pct), tick_size)
-            reason   = f"+{profit_in_r:.1f}R → стоп на +2R"
-        elif profit_in_r >= 2:
-            new_stop = round_price(entry * (1 + risk_pct), tick_size)
-            reason   = f"+{profit_in_r:.1f}R → стоп на +1R"
-        else:
-            new_stop = round_price(entry * (1 + BREAKEVEN_BUFFER), tick_size)
-            reason   = "+1R достигнут → безубыток"
-                # Проверяем текущий стоп на Bybit (не двигать если уже выставлен правильно)
+        stop_r, reason = ladder_target(profit_in_r)
+        new_stop = round_price(
+            entry * (1 + (stop_r * risk_pct if stop_r > 0 else BREAKEVEN_BUFFER)),
+            tick_size,
+        )
+        # Проверяем текущий стоп на Bybit (не двигать если уже выставлен правильно)
         current_bybit_stop = get_current_stop(session, symbol)
         if current_bybit_stop >= new_stop:
             log.info(f"  → стоп на Bybit ({current_bybit_stop:.4f}) уже >= нового ({new_stop:.4f})")
             # Обновляем БД если там устаревшее значение
             if stop < new_stop:
                 update_trade(trade_id, {"stop_price": new_stop})
+            # Стоп уже на месте (например, подтянут вручную) — трейлинг всё равно нужен
+            ensure_native_trailing(session, symbol, entry, trailing_pct, tick_size)
             continue
 
         # Двигаем стоп на Bybit
         try:
-            trailing_distance = round(entry * trailing_pct, 8)
+            trailing_distance = round_price(entry * trailing_pct, tick_size)
             session.set_trading_stop(
                 category="linear",
                 symbol=symbol,
@@ -316,7 +363,7 @@ def check_and_move_stops(session: HTTP) -> None:
             update_trade(trade_id, {"stop_price": new_stop})
 
             tg_send(
-                f"🔒 <b>{symbol}</b> — стоп перенесён в безубыток\n"
+                f"🔒 <b>{symbol}</b> — стоп подтянут\n"
                 f"   Причина: {reason}\n"
                 f"   Новый стоп: <code>${new_stop}</code>\n"
                 f"   Цена входа: <code>${entry}</code>\n"
