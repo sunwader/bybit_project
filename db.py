@@ -5,6 +5,7 @@ db.py — модуль работы с базой данных SQLite.
 
 import os
 import sqlite3
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -311,6 +312,52 @@ def save_account_pnl_rows(rows: list[dict]) -> int:
         return inserted
     finally:
         conn.close()
+
+
+def get_realized_drawdown(lookback_days: int = 30, now: Optional[datetime] = None) -> tuple[float, float, float]:
+    """
+    Просадка реализованного P&L аккаунта от максимума за последние lookback_days.
+    Пополнения/выводы не искажают кривую: считается накопленный closed_pnl,
+    а относительная просадка — к капиталу на момент пика (внесено + пик P&L).
+    Возвращает (доля просадки, пик P&L $, текущий P&L $). (0, 0, 0) если данных нет.
+    """
+    now = now or datetime.now()
+    conn = get_connection()
+    try:
+        pnl_rows = conn.execute(
+            "SELECT closed_time, closed_pnl FROM account_pnl "
+            "WHERE closed_time IS NOT NULL ORDER BY closed_time, id"
+        ).fetchall()
+    finally:
+        conn.close()
+    if not pnl_rows:
+        return 0.0, 0.0, 0.0
+
+    cutoff = (now - timedelta(days=lookback_days)).strftime("%Y-%m-%d %H:%M:%S")
+    now_s = now.strftime("%Y-%m-%d %H:%M:%S")
+    pnl_rows = [r for r in pnl_rows if str(r["closed_time"])[:19] <= now_s]
+    if not pnl_rows:
+        return 0.0, 0.0, 0.0
+    cum = 0.0
+    peak = None
+    for r in pnl_rows:
+        cum += float(r["closed_pnl"] or 0)
+        if str(r["closed_time"])[:19] >= cutoff:
+            peak = cum if peak is None else max(peak, cum)
+    if peak is None:  # за окно закрытий не было — просадки нет
+        return 0.0, cum, cum
+    # точка отсчёта окна: накопленный P&L прямо перед ним
+    before = 0.0
+    for r in pnl_rows:
+        if str(r["closed_time"])[:19] >= cutoff:
+            break
+        before += float(r["closed_pnl"] or 0)
+    peak = max(peak, before)
+
+    equity_at_peak = get_net_deposited() + peak
+    if equity_at_peak <= 0:
+        return 0.0, peak, cum
+    return max(0.0, (peak - cum) / equity_at_peak), peak, cum
 
 
 def get_all_account_pnl() -> list[dict]:

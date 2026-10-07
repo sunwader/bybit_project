@@ -23,7 +23,7 @@ import pandas as pd
 from dotenv import load_dotenv
 from pybit.unified_trading import HTTP
 
-from db import init_db, save_trade
+from db import init_db, save_trade, get_realized_drawdown
 
 # ──────────────────────────────────────────────
 # Конфигурация
@@ -50,6 +50,14 @@ RS_OVERRIDE_RISK_MULT = float(os.getenv("RS_OVERRIDE_RISK_MULT", "0.75"))
 # Множитель риска, если BTC за последние 4 часа в минусе (сильная слабость,
 # ниже -BTC_ENTRY_SKIP_PCT, до сюда не доходит — сканер не выдаёт кандидатов).
 BTC_ENTRY_RISK_MULT = float(os.getenv("BTC_ENTRY_RISK_MULT", "0.5"))
+
+# Троттлинг по просадке: если реализованный P&L ниже максимума за последние
+# DD_LOOKBACK_DAYS дней больше чем на DD_THROTTLE_PCT (от капитала на пике),
+# риск на сделку умножается на DD_RISK_MULT. Возвращается к норме сам, когда
+# просадка сокращается. Ограничивает ущерб в плохие недели, ожидание не меняет.
+DD_THROTTLE_PCT  = float(os.getenv("DD_THROTTLE_PCT", "0.08"))
+DD_RISK_MULT     = float(os.getenv("DD_RISK_MULT", "0.5"))
+DD_LOOKBACK_DAYS = int(os.getenv("DD_LOOKBACK_DAYS", "30"))
 
 # Максимальная доля баланса, отведённая под маржу одной позиции
 MAX_MARGIN_PCT = float(os.getenv("MAX_MARGIN_PCT", "0.10"))
@@ -538,14 +546,31 @@ def get_btc_return_4h(session: HTTP) -> float | None:
         return None
 
 
-def compute_effective_risk_pct(rs_override: bool, btc4h: float | None) -> float:
-    """Риск на сделку: базовый, ×RS-множитель для RS-override, ×BTC-множитель при BTC 4ч < 0."""
+def get_drawdown_mult() -> tuple[float, float]:
+    """
+    Множитель риска по просадке реализованного капитала за DD_LOOKBACK_DAYS:
+    DD_RISK_MULT, если просадка от пика > DD_THROTTLE_PCT, иначе 1.0.
+    Возвращает (множитель, просадка). При сбое чтения базы — (1.0, 0.0).
+    """
+    try:
+        dd, _peak, _cur = get_realized_drawdown(DD_LOOKBACK_DAYS)
+    except Exception as e:
+        log.warning(f"Просадка капитала: не удалось посчитать — {e}")
+        return 1.0, 0.0
+    return (DD_RISK_MULT if dd > DD_THROTTLE_PCT else 1.0), dd
+
+
+def compute_effective_risk_pct(rs_override: bool, btc4h: float | None, dd_mult: float = 1.0) -> float:
+    """
+    Риск на сделку: базовый, ×RS-множитель для RS-override, ×BTC-множитель
+    при BTC 4ч < 0, ×dd_mult при просадке капитала от пика.
+    """
     pct = RISK_PCT
     if rs_override:
         pct *= RS_OVERRIDE_RISK_MULT
     if btc4h is not None and btc4h < 0:
         pct *= BTC_ENTRY_RISK_MULT
-    return pct
+    return pct * dd_mult
 
 
 def get_open_position(session: HTTP, symbol: str) -> dict | None:
@@ -765,7 +790,8 @@ def main() -> None:
     # Размер позиции от риска (0.75% баланса, вдвое меньше на RS-override)
     btc4h = get_btc_return_4h(session)
     btc_weak = btc4h is not None and btc4h < 0
-    effective_risk_pct = compute_effective_risk_pct(args.rs_override, btc4h)
+    dd_mult, dd = get_drawdown_mult()
+    effective_risk_pct = compute_effective_risk_pct(args.rs_override, btc4h, dd_mult)
     risk_amount = balance * effective_risk_pct
     qty_raw     = risk_amount / stop_distance
     qty_total   = round_qty(qty_raw, qty_step)
@@ -780,6 +806,9 @@ def main() -> None:
     if btc4h is not None:
         note = f"риск ×{BTC_ENTRY_RISK_MULT:.2g}" if btc_weak else "без снижения риска"
         print(f"  [i] BTC за 4ч: {btc4h:+.2f}% — {note}")
+    if dd_mult != 1.0:
+        print(f"  [i] Просадка капитала {dd:.1%} от пика за {DD_LOOKBACK_DAYS} дн. "
+              f"(порог {DD_THROTTLE_PCT:.0%}) — риск ×{dd_mult:.2g}")
     if effective_risk_pct != RISK_PCT:
         print(f"  [i] Итоговый риск: {RISK_PCT:.2%} → {effective_risk_pct:.2%}")
     print(f"\n  Риск:           ${risk_amount:.2f}  ({effective_risk_pct:.2%} баланса)")
@@ -1081,7 +1110,8 @@ def main() -> None:
         "qty_tp1":            qty_tp1_a,
         "qty_tp2":            qty_tp2_a,
         "qty_runner":         qty_runner_a,
-        "btc_regime":         btc_msg + (f" | BTC4h {btc4h:+.2f}%" if btc4h is not None else ""),
+        "btc_regime":         btc_msg + (f" | BTC4h {btc4h:+.2f}%" if btc4h is not None else "")
+                              + (f" | DD {dd:.1%} x{dd_mult:.2g}" if dd_mult != 1.0 else ""),
         "volume_24h":         volume_24h,
         "open_interest":      open_interest,
         "spread":             spread_pct,
