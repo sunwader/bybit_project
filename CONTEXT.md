@@ -1,101 +1,167 @@
-# Bybit Auto Trading Bot — Project Context
+# Bybit Auto Trading Bot (Bull Market Breakout System) — контекст проекта
 
-## Server
-- **SSH:** `root@5.35.44.92 -p 2222`
-- **Project path:** `/root/bybit_project/`
-- **Note:** SSH from PowerShell (exit code 255 always) — use patches via Python in open SSH session
-- **Deploy method for Cyrillic code:** `python3 -c "import base64; exec(base64.b64decode('...').decode())"`
+Файл для любого, кто продолжает работу над проектом: другой ноутбук, другая LLM,
+новая сессия. Сначала прочитать его целиком, затем `README.md`.
+Актуальность: код — коммит `1b39a17` (2026-10-07), документ обновлён 2026-11-30.
+**Чего здесь нет:** состояния торговли после 2026-10-07 — последний полный анализ
+сделан тогда (см. раздел «История анализов» и «Открытые вопросы»).
 
-## Services (systemd)
-| Service | Purpose |
+## Что это
+
+Торговая система для линейных USDT-перпетуалов Bybit, long-only: пробой 20-часового
+максимума на 1H, сканирование каждые 30 минут, вход стоп-лимитом, автоматическое
+сопровождение стопа. Работает на боевом сервере под systemd, торгует реальные деньги
+(капитал порядка $300). Любое изменение — это изменение живой торговли.
+
+## Сервер и доступ
+
+- **Хост:** `root@5.35.44.92`, SSH-порт **2222**, проект в `/root/bybit_project/`.
+- **Постоянного доступа у ассистентов нет.** Принятый процесс: на сессию генерируется
+  временный ключ `ssh-keygen -t ed25519`, пользователь сам добавляет **публичную**
+  часть в `~/.ssh/authorized_keys` на сервере (команда `echo '<ключ>' >> ~/.ssh/authorized_keys`
+  выполняется *на сервере*, не в локальном PowerShell), после работы ключ удаляется
+  (`sed -i '/<comment>/d'`) и приватный файл стирается.
+- Деплой и SSH из автоматизированной сессии могут блокироваться политикой прав;
+  тогда нужен режим с ручным подтверждением, либо пользователь запускает команды сам.
+- **Секреты не хранятся в git:** `.env` (API-ключи Bybit, Telegram), `trades.db`,
+  логи — в `.gitignore`. Шаблон — `.env.example`. Репозиторий на GitHub должен быть
+  приватным.
+
+## Сервисы (systemd, шаблоны в `deploy/systemd/`)
+
+| Юнит | Назначение |
 |---|---|
-| `bybit-scheduler.service` | Main loop: scan → signal → open trade |
-| `bybit-app.service` | Flask web journal (trade history) |
-| `bybit-monitor.timer` | Runs monitor.py every few minutes |
+| `bybit-scheduler.service` | Главный цикл `scheduler.py --interval 30`: скан → кандидат → вход |
+| `bybit-app.service` | Flask-журнал (веб) |
+| `bybit-monitor.timer` (5 мин) | `monitor.py && sync_trades.py` |
+| `bybit-pnl-sync.timer` (5 мин) | `sync_account_pnl.py` |
 
-- `trade_entry.py` and `monitor.py` are subprocesses — no restart needed after patching
-- `scheduler.py` changes require: `systemctl restart bybit-scheduler.service`
-- Logs: `tail -f /root/bybit_project/scheduler.log`
+- `trade_entry.py`, `monitor.py`, `scanner.py` вызываются как **отдельные процессы** —
+  после замены файла рестарт не нужен. Для `scheduler.py`: `systemctl restart bybit-scheduler.service`.
+- Логи рядом с кодом: `scheduler.log`, `monitor.log`, `trade_entry.log`, `scanner.log`,
+  `sync_trades.log`, `sync_account_pnl.log`.
 
-## Key Files
-| File | Role |
+## Файлы
+
+| Файл | Роль |
 |---|---|
-| `scheduler.py` | Main loop, Telegram commands, calls scanner + trade_entry |
-| `scanner.py` | Finds breakout candidates, RS filter |
-| `trade_entry.py` | Opens position on Bybit (limit order + TP + stop) |
-| `monitor.py` | Manages stop-loss (step-up trailing) |
-| `sync_trades.py` | Syncs closed positions from Bybit → DB |
-| `app.py` | Flask web journal |
-| `db.py` | SQLite helpers |
-| `trades.db` | SQLite database |
+| `scheduler.py` | Цикл, Telegram-команды (`/scan`, `/status`, `/stop`), лимит 5 открытых позиций, один вход за скан |
+| `scanner.py` | Поиск кандидатов: фильтры, BTC-режим, RS-override, пауза входов по BTC 4ч |
+| `trade_entry.py` | Расчёт позиции и риска, лимит-ордер, SL/TP1, запись в БД |
+| `monitor.py` | Лестница стопа, нативный трейлинг, уведомление «слабость BTC» |
+| `sync_trades.py` | Закрывает сделки бота в БД по данным Bybit |
+| `sync_account_pnl.py` | Синк всего closed P&L аккаунта в `account_pnl` |
+| `repair_trades_pnl.py` | Разовый ремонт истории `trades` по `account_pnl` (dry-run по умолчанию) |
+| `position_monitor.py` | Старый WebSocket-монитор (в текущем контуре не используется) |
+| `app.py`, `templates/` | Веб-журнал: `/`, `/trade/<id>`, `/capital`, `/regime` |
+| `db.py` | SQLite: `trades`, `cashflow`, `account_pnl`; `get_realized_drawdown` |
 
-## Strategy: Bull Market Breakout
-- **Entry:** 20-candle high breakout, limit order at breakout level
-- **Risk:** 3% per trade, leverage x3
-- **Stop:** ATR-based (min 6% from entry), stored as decimal in DB (`stop_distance_pct = 0.06`, NOT `6.0`)
-- **TP1:** +2R, closes 20% of position (limit order placed immediately after fill)
-- **TP2:** disabled (was 30% at +4R — removed)
-- **Runner:** 80% of position, managed by trailing stop
+## Стратегия и параметры (на 2026-10-07)
 
-## Filters
-| Filter | Value |
+- **Вход:** максимум последних 20 закрытых 1H-свечей; цена выше уровня, но не дальше
+  1×ATR; вход = уровень + 0.1×ATR; тренд монеты на 1H (цена > EMA50, EMA20 > EMA50).
+- **Стоп:** `min(уровень − 0.5 ATR, вход − 2 ATR, вход × 0.94)` на практике почти всегда
+  6% от входа (`STOP_MIN_PCT = 0.06`, допустимо до 15%). `stop_distance_pct` хранится
+  **десятичной дробью** (0.06, не 6.0).
+- **TP1:** +2R, 20% позиции. TP2 отключён. Runner 80% — лестница стопа + нативный трейлинг
+  на дистанции `вход × trailing_pct` (10%).
+- **Лестница стопа (`monitor.py`, `STOP_LADDER`):** +1R → безубыток (+0.1%), +1.25R → +0.25R,
+  +1.5R → +0.5R, +2R → +1R, +3R → +2R, +4R → +3R. Стоп никогда не опускается. Если стоп
+  на бирже уже выше цели (например, подтянут вручную), монитор всё равно запускает
+  нативный трейлинг, не трогая стоп.
+- **Риск на сделку** = `RISK_PCT` (в `.env` сервера **0.02**, дефолт в коде 0.0075) ×
+  множители, которые перемножаются:
+  - RS-override: `RS_OVERRIDE_RISK_MULT` = 0.75;
+  - BTC за 4ч < 0: `BTC_ENTRY_RISK_MULT` = 0.5;
+  - просадка: если накопленный `account_pnl` ниже пика за 30 дней больше чем на 8%
+    (от капитала на пике) — `DD_RISK_MULT` = 0.5 (`DD_THROTTLE_PCT`, `DD_LOOKBACK_DAYS`).
+  Фактический риск пишется в `trades.risk_pct`, метки в `trades.btc_regime`.
+- **Плечо:** `LEVERAGE` из `.env` (на сервере 3; дефолт в коде 2).
+- **Лимит:** 5 одновременных позиций (`scheduler.py`).
+
+### Фильтры сканера
+
+| Фильтр | Значение |
 |---|---|
-| BTC regime | Swing lows ascending + price above EMA50/EMA200 on 4H |
-| Volume 24H | ≥ $20M |
-| Open Interest | ≥ $20M |
-| Spread | ≤ 0.1% |
-| Funding rate | ≤ 0.05% |
-| RS override | Altcoin outperforms BTC by ≥ +5% over 24H → bypasses BTC filter |
+| Объём 24ч / OI | ≥ $20M / ≥ $20M |
+| Спред / funding | ≤ 0.1% / ≤ 0.05% |
+| BTC-режим | 4H: цена > EMA50 > EMA200, растущие минимумы, нет падения > 2.5% за 1H |
+| RS-override | при непройденном BTC-фильтре: альт опережает BTC на ≥ 8% за 24ч И цена альта выше 4H EMA50 |
+| Пауза входов | BTC за 4ч ≤ −0.5% (`BTC_ENTRY_SKIP_PCT`) — сканер кандидатов не выдаёт; `--no-btc-gate` отключает (только разведка) |
 
-## Stop Management (monitor.py)
-Step-up trailing — stop rises as profit accumulates:
-- **+1R profit** → stop to breakeven (entry + 0.1% buffer)
-- **+2R profit** → stop to +1R
-- **+3R profit** → stop to +2R
-- **+4R profit** → stop to +3R
+Вселенная — все линейные USDT-перпетуалы Bybit, включая нетрадиционные (акции/металлы
+вроде SOXLUSDT, MSTRUSDT, XAUTUSDT).
 
-On each step, Bybit trailing stop is also activated: `trailingStop = entry × trailing_pct`
+## База данных и учёт P&L
 
-## Telegram Commands
-- `/scan` — force immediate scan
-- `/status` — bot status + balance
-- `/stop` — stop scheduler
+- `trades` — сделки бота. `trades.result_usd/result_r` исторически занижались (sync закрывал
+  сделку по самой ранней записи частичного TP1); исправлено коммитом `b30fa5e`
+  и `repair_trades_pnl.py`.
+- `account_pnl` — **источник истины** по P&L (closed P&L всего аккаунта с Bybit; одна позиция
+  даёт несколько записей: TP1 + закрытие runner'а). Сопоставление записи со сделкой:
+  тот же `symbol` и `|opened_time − created_at| ≤ 10 мин`; R = сумма P&L / `risk_amount`.
+  Bybit отдаёт closed-pnl окнами по 7 дней.
+- `cashflow` — пополнения/выводы (`type` = deposit|withdrawal). Журнал на `/` считает
+  скорректированный результат с их учётом. Добавлять через страницу `/capital`.
 
-## Database
-- **Path:** `/root/bybit_project/trades.db`
-- **Tables:** `trades`, `transfers`
-- **Important:** `stop_distance_pct` stored as decimal (e.g. `0.06` = 6%) — do NOT divide by 100 again
-- `transfers` table: tracks deposits/withdrawals for adjusted P&L calculation
+## Деплой: правила, выстраданные ошибками
 
-## Known Bugs Fixed
-1. **Telegram commands not responding** — sequential `tg_check_command()` calls consumed each other's offset. Fixed with `tg_check_all_commands()` single API call.
-2. **Breakeven stop firing immediately** — `risk_pct = float(...) / 100` double-divided decimal. Fixed by removing `/ 100`.
-3. **False "order placed" Telegram messages** — `trade_entry.py` exited with `sys.exit(0)` on filter rejection. Fixed: exit(1) for all rejections.
-4. **RS override not passed to trade_entry.py** — scanner marked candidates as RS override but trade_entry.py re-ran BTC filter. Fixed: `--rs-override` CLI flag.
-5. **Double logging** — `FileHandler` in Python + `StandardOutput=append` in systemd both wrote to same file. Fixed: removed FileHandler, systemd handles file capture.
-6. **Duplicate scan on /scan** — `/scan` triggered scan both in command handler AND in regular cycle. Fixed: removed redundant handler from top of main loop.
-7. **XAUTUSDT duplicate trades (IDs 5,6)** — same position recorded 3x by sync_trades.py. Deleted duplicates.
+1. **Перед любым деплоем сверить md5 серверных файлов с `git show HEAD:<file>`.** Сервер
+   раньше патчился напрямую, и слепая перезапись локальным файлом дважды откатывала
+   серверные исправления (в том числе `--rs-override` пропадал на день).
+2. Бэкап в `backup_<дата>` на сервере, затем `diff` — в нём должны быть только ожидаемые
+   удаления (`grep '^<'`), затем `python3 -m py_compile`.
+3. Нормализовать CRLF → LF (`tr -d '\r'`) при выгрузке с Windows.
+4. После замены — прогон на живом сервере: `scanner.py --dry-run`, один цикл монитора.
+5. Проверить, не переопределена ли константа в `.env` сервера (он перебивает дефолты кода).
+6. Для кириллицы в патчах через `python3 -c` использовать heredoc `<< 'EOF'` или base64.
+7. Отозвать временный SSH-ключ.
 
-## P&L Accounting
-- Journal at `app.py` shows **adjusted P&L** = trade P&L + withdrawals − deposits
-- Withdrawals/deposits tracked in `transfers` table
-- To add a transfer: `sqlite3 /root/bybit_project/trades.db "INSERT INTO transfers (date, amount, direction, note) VALUES ('2026-08-28', 30.0, 'withdrawal', 'note');"`
+## Известные грабли
 
-## Patching Best Practices
-```bash
-# 1. Check exact text before patching
-python3 -c "s=open('/root/bybit_project/FILE.py').read(); idx=s.find('search_term'); print(repr(s[idx-50:idx+200]))"
+- Telegram-команды: опрос должен идти единым вызовом (`tg_check_all_commands`).
+- `trade_entry.py` на любом отказе фильтров завершается `sys.exit(1)`, иначе планировщик
+  шлёт ложное «ордер размещён».
+- Запись сделки в БД защищена retry и Telegram-алертом при сбое.
+- Дубли сделок в `trades` возможны, если sync закрывает по неверной записи; проверять
+  по `account_pnl`.
+- Пользователь иногда вручную подтягивает стопы или режет убытки по настроению рынка —
+  в данных это видно как «ручные» выходы, учитывать при оценке стратегии.
 
-# 2. Apply patch
-python3 << 'EOF'
-s = open('/root/bybit_project/FILE.py').read()
-s = s.replace('old', 'new')
-open('/root/bybit_project/FILE.py', 'w').write(s)
-import subprocess
-r = subprocess.run(['python3', '-m', 'py_compile', '/root/bybit_project/FILE.py'])
-print('syntax:', 'OK' if r.returncode==0 else 'ERROR')
-EOF
+## История анализов (метод и выводы)
 
-# 3. For Cyrillic in strings — use heredoc << 'EOF' (not python3 -c)
-# 4. For complex patches — use base64 encoding
-```
+Метод: публичные 5-минутные свечи Bybit (`/v5/market/kline`, без авторизации), симулятор
+выходов бота, метки first-touch (+1R раньше −1R), плацебо-тест (сдвиг BTC-ряда по времени),
+walk-forward, метрики sumR / PF / sumR без топ-3 / maxDD. Скрипты анализа лежали во
+временной папке сессии и в репозиторий не вошли.
+
+- **2026-09-24:** прибыль держится на 3–4 runner'ах (без топ-3 результат отрицательный);
+  ~30% сделок — полные стопы без хода. Не помогают: другая доля/уровень TP1, поздний
+  безубыток, тайм-стоп, ширина стопа. Помог бы выход по слабости BTC (внедрён только как
+  уведомление) и фильтр входа по BTC 4ч (внедрён).
+- **2026-10-07:** реализованный P&L упал с +53.6 (пик 26.09) до +10.6. Причина — режим рынка:
+  у сырых сигналов средний R по неделям +0.58 → −0.06 → −0.45 → −0.63. Гипотеза «сканер
+  слишком редкий» опровергнута (шаг 5 мин даёт на 30% больше сигналов, но лишние хуже).
+  Реальные причины малого числа входов: пустые сканы (фильтры) и лимит 5 позиций (позиции
+  висят днями). Убытки сконцентрированы в сделках режима «ok» с риском 3%. После этого
+  введены риск 2% и троттлинг по просадке.
+- RS-override: по истинным данным в R не хуже обычных входов (avgR +0.16 против −0.07), но
+  выборка мала (11 сделок после ужесточения), прибыль от 2 runner'ов.
+
+## Открытые вопросы и планы
+
+1. **Состояние после 2026-10-07 неизвестно.** Пользователь сообщает о рекордно отрицательном
+   P&L. Нужна свежая выгрузка (`trades.db`, `scheduler.log`, `btc_weak_shadow.csv`) и анализ:
+   когда началась просадка, как сработал троттлинг, не сломалось ли что-то технически.
+2. **Идеи, не внедрённые:** лог всех кандидатов с причиной отказа (оценка пропущенных
+   пробоев); лимит суммарного риска вместо лимита по числу позиций; фильтр «перегрева BTC»
+   (BTC 4ч ≥ +2%); адаптивный фильтр по успешности недавних пробоев (сначала только
+   теневой режим); оценка `btc_weak_shadow.csv` по правилу «слабость BTC».
+3. **Шорт-режим** (пробой вниз, зеркальная стратегия) — крупная отдельная работа: свои
+   фильтры, стоп/трейлинг в обратную сторону, изменения в `monitor.py`. Решено делать в
+   новой сессии. При старте: прочитать этот файл, сверить с сервером до первого деплоя.
+
+## Telegram
+
+`/scan` — немедленный скан, `/status` — состояние и баланс, `/stop` — остановить планировщик.
+Бот шлёт уведомления о входах, подтянутых стопах и (только уведомлением) о слабости BTC.
