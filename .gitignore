@@ -18,3 +18,6 @@ Bybit-UM-TransactionLog-*.csv
 # Состояние/лог правила «слабость BTC» (monitor.py)
 btc_weak_state.json
 btc_weak_shadow.csv
+
+# Личные выгрузки с Bybit (финансовые данные)
+data/
