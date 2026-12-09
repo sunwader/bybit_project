@@ -23,3 +23,7 @@ btc_weak_shadow.csv
 data/
 analysis/*.json
 analysis/*.log
+
+# Состояние ассистента ручной торговли
+assistant_state.json
+assistant_state.json.tmp
