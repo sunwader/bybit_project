@@ -70,7 +70,7 @@ def build(data):
     return np.array(days), P, F
 
 
-def backtest(days, P, F, looks=LOOKS, long_only=False):
+def backtest(days, P, F, looks=LOOKS, long_only=False, band=0.0):
     n, m = P.shape
     R = np.full((n, m), np.nan); R[1:] = P[1:] / P[:-1] - 1
     W = np.zeros((n, m))
@@ -93,6 +93,13 @@ def backtest(days, P, F, looks=LOOKS, long_only=False):
         g = np.abs(w).sum()
         if g > MAX_GROSS: w *= MAX_GROSS / g
         W[t] = w
+    if band > 0:   # полоса ребаланса: торговать монету, только если вес сдвинулся > band или сменился знак
+        H = np.zeros_like(W)
+        for t in range(1, n):
+            d = np.abs(W[t] - H[t - 1]) > band
+            flip = np.sign(W[t]) != np.sign(H[t - 1])
+            H[t] = np.where(d | flip, W[t], H[t - 1])
+        W = H
     pnl = np.zeros(n)
     for t in range(1, n):
         r = np.nan_to_num(R[t]); w = W[t - 1]
@@ -116,9 +123,12 @@ if __name__ == "__main__":
     start = max(LOOKS) + VOL_N + 1
     days, P, F = days, P, F
     res = {}
-    res["ансамбль 20/60/120, лонг+шорт"] = backtest(days, P, F)[0]
-    res["ансамбль, только лонг"] = backtest(days, P, F, long_only=True)[0]
-    for L in LOOKS: res[f"только {L} дней, лонг+шорт"] = backtest(days, P, F, looks=(L,))[0]
+    BAND = float(os.environ.get("BAND", "0.02"))
+    res["без полосы (прежний)"] = backtest(days, P, F)[0]
+    res["ансамбль 20/60/120, лонг+шорт"] = backtest(days, P, F, band=BAND)[0]
+    for b in (0.01, 0.04): res[f"  полоса {b:.0%} (проверка)"] = backtest(days, P, F, band=b)[0]
+    res["ансамбль, только лонг"] = backtest(days, P, F, long_only=True, band=BAND)[0]
+    for L in LOOKS: res[f"только {L} дней, лонг+шорт"] = backtest(days, P, F, looks=(L,), band=BAND)[0]
     rb = np.nan_to_num(P[1:, 0] / P[:-1, 0] - 1); res["бенчмарк: BTC купить и держать"] = np.r_[0, rb]
     sl = slice(start, len(days))
     d0 = datetime.fromtimestamp(days[start] / 1000, timezone.utc).date(); d1 = datetime.fromtimestamp(days[-1] / 1000, timezone.utc).date()
