@@ -311,11 +311,12 @@ def main() -> None:
     session = HTTP(testnet=TESTNET, demo=DEMO, api_key=API_KEY, api_secret=API_SECRET)
     log.info(f"Ассистент запущен (DRY_RUN={DRY_RUN}, DEMO={DEMO}, опрос {POLL_SEC} с)")
     tg_send(f"🤖 Ассистент запущен (опрос раз в {POLL_SEC} с)")
-    state = load_state()
+    state = {} if DRY_RUN else load_state()
     while True:
         try:
             state = cycle(session, state)
-            save_state(state)
+            if not DRY_RUN:          # в DRY_RUN не запоминаем позиции: после переключения они обработаются заново
+                save_state(state)
         except Exception as e:
             log.error(f"Цикл: {e}")
         time.sleep(POLL_SEC)
