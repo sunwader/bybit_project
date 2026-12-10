@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/root/bybit_project
-ExecStart=/usr/bin/python3 assistant.py
+ExecStart=/root/bybit_project/venv/bin/python assistant.py
 Restart=always
 RestartSec=15
 StandardOutput=journal
