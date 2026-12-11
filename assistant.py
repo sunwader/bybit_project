@@ -10,7 +10,8 @@ assistant.py — ассистент ручной торговли на Bybit (US
   3. Лестница стопа, как в прежнем боте: +1R -> безубыток (+0.1%), +1.25R -> +0.25R,
      +1.5R -> +0.5R, +2R -> +1R, +3R -> +2R, +4R -> +3R.
   4. Уведомления в Telegram: новая позиция, стоп поставлен/подтянут, позиция закрыта.
-  5. Алерты о новых исторических максимумах монет (ath_alerts.py).
+  5. Добор: стоп подтягивается так, чтобы риск в долларах остался прежним (только ближе).
+  6. Алерты о новых исторических максимумах монет (ath_alerts.py).
 
 Правила безопасности:
   - стоп только подтягивается в сторону прибыли и никогда не отодвигается;
@@ -249,16 +250,52 @@ def handle_new(session, pos: dict, st: dict) -> dict:
             f"   Стоп: <code>{stop}</code> ({src}; 1R = {risk / entry * 100:.1f}%)\n"
             f"   Трейлинг {TRAILING_PCT:.0%} от входа включится на +1R (<code>{trail_active}</code>)"
             + ("" if not has_trail else "\n   Трейлинг уже был задан — не трогаю"))
-    return {"symbol": sym, "side": side, "entry": entry, "risk": risk, "stop": stop, "size": pos["size"]}
+    return {"symbol": sym, "side": side, "entry": entry, "risk": risk, "stop": stop, "size": pos["size"],
+            "risk_usd": risk * float(pos["size"])}
+
+
+def add_on_stop(side: str, entry: float, size: float, risk_usd: float) -> tuple[float, float]:
+    """После добора: (стоп, 1R) так, чтобы риск в долларах остался прежним."""
+    d = risk_usd / size if size > 0 else 0.0
+    return (entry - d if side == "Buy" else entry + d), d
+
+
+def handle_add(session, pos: dict, t: dict, price: float, entry: float, size: float) -> None:
+    """Добор: подтянуть стоп так, чтобы риск в $ не вырос. Стоп только приближается."""
+    sym, side = t["symbol"], t["side"]
+    risk_usd = t.get("risk_usd") or t["risk"] * float(t["size"])
+    stop, d = add_on_stop(side, entry, size, risk_usd)
+    stop = round_stop(side, stop, tick_size(session, sym))
+    cur = float(pos.get("stopLoss") or 0)
+    t["risk"], t["risk_usd"] = d, risk_usd
+    log.info(f"{sym}: добор {t['size']} → {size}, средняя {t['entry']} → {entry}; "
+             f"стоп для риска ${risk_usd:.2f}: {stop} (сейчас {cur})")
+    if not is_tighter(side, stop, cur):
+        tg_send(f"➕ <b>{sym}</b> — добор, средняя <code>{entry}</code>\n"
+                f"   Ваш стоп <code>{cur}</code> уже не дальше нужного — не трогаю")
+        return
+    if not valid_vs_market(side, stop, price):
+        tg_send(f"🚨 <b>{sym}</b> — добор: чтобы риск остался ${risk_usd:.2f}, стоп должен быть "
+                f"<code>{stop}</code>, но цена уже за ним (<code>{price}</code>). "
+                f"Риск вырос — решите вручную!")
+        log.warning(f"{sym}: стоп после добора {stop} за рынком {price} — только уведомление")
+        return
+    set_protection(session, pos, stop=stop)
+    t["stop"] = stop
+    tg_send(f"➕ <b>{sym}</b> — добор, стоп подтянут\n"
+            f"   Средняя: <code>{t['entry']}</code> → <code>{entry}</code>\n"
+            f"   Стоп: <code>{cur}</code> → <code>{stop}</code> (риск остаётся ${risk_usd:.2f})")
 
 
 def handle_open(session, pos: dict, t: dict, price: float) -> None:
     sym, side = t["symbol"], t["side"]
-    entry = float(pos["avgPrice"])
-    if abs(entry - t["entry"]) / t["entry"] > 1e-9:      # добор/частичное закрытие изменили среднюю
+    entry = float(pos["avgPrice"]); size = float(pos["size"])
+    t.setdefault("risk_usd", t["risk"] * float(t["size"]))
+    if size > float(t["size"]) * (1 + 1e-9):              # добор
+        handle_add(session, pos, t, price, entry, size)
+    elif abs(entry - t["entry"]) / t["entry"] > 1e-9:
         log.info(f"{sym}: средняя цена {t['entry']} → {entry}, 1R остаётся {t['risk']:.6g}")
-        t["entry"] = entry
-    t["size"] = pos["size"]
+    t["entry"], t["size"] = entry, pos["size"]
     r_now = profit_r(side, entry, price, t["risk"])
     tgt = ladder_stop(side, entry, t["risk"], r_now)
     if not tgt:

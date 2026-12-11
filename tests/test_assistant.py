@@ -105,3 +105,35 @@ def test_stop_beyond_market_only_alerts():
     s = FakeSession(); p = pos(entry=100.0); p["markPrice"] = "95"; s.pos = [p]; s.price = {"XUSDT": 95}
     st = a.cycle(s, {})
     assert s.calls == [] and st == {}
+
+
+def test_add_on_keeps_dollar_risk_long():
+    s = FakeSession(); s.pos = [pos(entry=100.0)]; s.price = {"XUSDT": 100}
+    st = a.cycle(s, {})                                # стоп 96, размер 1, риск $4
+    s.pos[0].update(size="2", avgPrice="105", markPrice="106"); s.price["XUSDT"] = 106
+    st = a.cycle(s, st)
+    assert s.calls[-1]["stopLoss"] == "103.0"          # 105 − 4/2
+    t = st["XUSDT:Buy:0"]
+    assert t["risk"] == 2 and t["risk_usd"] == 4 and t["size"] == "2"
+
+
+def test_add_on_short_and_no_widening():
+    s = FakeSession(); s.pos = [pos(side="Sell", entry=100.0)]; s.price = {"XUSDT": 100}
+    st = a.cycle(s, {})                                # стоп 104, риск $4
+    s.pos[0].update(size="2", avgPrice="98", markPrice="97.5"); s.price["XUSDT"] = 97.5
+    st = a.cycle(s, st)
+    assert s.calls[-1]["stopLoss"] == "100.0"          # 98 + 4/2
+    # ручной стоп ближе нужного — не трогаем
+    s2 = FakeSession(); s2.pos = [pos(entry=100.0, stop="97")]; s2.price = {"XUSDT": 100}
+    st2 = a.cycle(s2, {})                              # риск $3
+    s2.pos[0].update(size="2", avgPrice="100.5", stopLoss="99.5", markPrice="101"); s2.price["XUSDT"] = 101
+    n = len(s2.calls); a.cycle(s2, st2)
+    assert len(s2.calls) == n                          # 100.5 − 1.5 = 99.0 < 99.5 — не ближе
+
+
+def test_add_on_stop_beyond_market_only_alerts():
+    s = FakeSession(); s.pos = [pos(entry=100.0)]; s.price = {"XUSDT": 100}
+    st = a.cycle(s, {})                                # риск $4
+    s.pos[0].update(size="4", avgPrice="101", markPrice="99.5"); s.price["XUSDT"] = 99.5
+    n = len(s.calls); a.cycle(s, st)                   # нужен стоп 100 > цены 99.5
+    assert len(s.calls) == n
