@@ -29,3 +29,5 @@ assistant_state.json
 assistant_state.json.tmp
 ath_cache.json
 ath_cache.json.tmp
+report_state.json
+report_state.json.tmp

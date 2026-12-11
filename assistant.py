@@ -12,6 +12,7 @@ assistant.py — ассистент ручной торговли на Bybit (US
   4. Уведомления в Telegram: новая позиция, стоп поставлен/подтянут, позиция закрыта.
   5. Добор: стоп подтягивается так, чтобы риск в долларах остался прежним (только ближе).
   6. Алерты о новых исторических максимумах монет (ath_alerts.py).
+  7. Ежедневный отчёт в 10:00 МСК: закрытые/открытые позиции, P&L за сутки (daily_report.py).
 
 Правила безопасности:
   - стоп только подтягивается в сторону прибыли и никогда не отодвигается;
@@ -352,6 +353,8 @@ def main() -> None:
     state = {} if DRY_RUN else load_state()
     from ath_alerts import AthWatcher
     ath = AthWatcher(tg_send)
+    from daily_report import DailyReporter
+    report = DailyReporter(tg_send, open_positions)
     while True:
         try:
             state = cycle(session, state)
@@ -363,6 +366,10 @@ def main() -> None:
             ath.step(session)
         except Exception as e:
             log.error(f"ATH: {e}")
+        try:                         # ежедневный отчёт (по умолчанию 10:00 МСК)
+            report.step(session)
+        except Exception as e:
+            log.error(f"Отчёт: {e}")
         time.sleep(POLL_SEC)
 
 
