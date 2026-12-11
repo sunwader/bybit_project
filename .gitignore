@@ -27,3 +27,5 @@ analysis/*.log
 # Состояние ассистента ручной торговли
 assistant_state.json
 assistant_state.json.tmp
+ath_cache.json
+ath_cache.json.tmp

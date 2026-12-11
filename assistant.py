@@ -10,6 +10,7 @@ assistant.py — ассистент ручной торговли на Bybit (US
   3. Лестница стопа, как в прежнем боте: +1R -> безубыток (+0.1%), +1.25R -> +0.25R,
      +1.5R -> +0.5R, +2R -> +1R, +3R -> +2R, +4R -> +3R.
   4. Уведомления в Telegram: новая позиция, стоп поставлен/подтянут, позиция закрыта.
+  5. Алерты о новых исторических максимумах монет (ath_alerts.py).
 
 Правила безопасности:
   - стоп только подтягивается в сторону прибыли и никогда не отодвигается;
@@ -312,6 +313,8 @@ def main() -> None:
     log.info(f"Ассистент запущен (DRY_RUN={DRY_RUN}, DEMO={DEMO}, опрос {POLL_SEC} с)")
     tg_send(f"🤖 Ассистент запущен (опрос раз в {POLL_SEC} с)")
     state = {} if DRY_RUN else load_state()
+    from ath_alerts import AthWatcher
+    ath = AthWatcher(tg_send)
     while True:
         try:
             state = cycle(session, state)
@@ -319,6 +322,10 @@ def main() -> None:
                 save_state(state)
         except Exception as e:
             log.error(f"Цикл: {e}")
+        try:                         # алерты ATH — после защиты позиций и независимо от неё
+            ath.step(session)
+        except Exception as e:
+            log.error(f"ATH: {e}")
         time.sleep(POLL_SEC)
 
 
